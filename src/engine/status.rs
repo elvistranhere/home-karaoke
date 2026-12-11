@@ -43,5 +43,9 @@ impl Status {
 /// Peak meter that decays smoothly between UI frames.
 pub fn publish_peak(slot: &AtomicF32, block_peak: f32) {
     let old = slot.get();
-    slot.set(if block_peak > old { block_peak } else { old * 0.9 + block_peak * 0.1 });
+    slot.set(if block_peak > old {
+        block_peak
+    } else {
+        old * 0.9 + block_peak * 0.1
+    });
 }

@@ -8,7 +8,8 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Gauge, List, ListItem, ListState, Paragraph, Tabs};
 
-use super::app::{App, TABS, Tab};
+use super::app::{App, InputKind, TABS, Tab};
+use super::songs::{Focus, ListMode};
 use crate::engine::params::{self, Param};
 
 const ACCENT: Color = Color::Cyan;
@@ -59,11 +60,22 @@ fn slider_line(app: &App, p: Param, selected: bool, width: usize) -> Line<'stati
     let bar_w = width.saturating_sub(40).clamp(10, 40);
     let filled = (frac * bar_w as f32).round() as usize;
     let value = if c.unit.is_empty() && c.max == 1.0 && c.step == 1.0 {
-        if v >= 0.5 { "on".to_string() } else { "off".to_string() }
+        if v >= 0.5 {
+            "on".to_string()
+        } else {
+            "off".to_string()
+        }
     } else if c.unit == "dB" && v <= -59.5 {
         "off".to_string()
     } else {
-        format!("{v:.1} {}", c.unit)
+        let decimals = if c.step < 0.1 {
+            2
+        } else if c.step < 1.0 {
+            1
+        } else {
+            0
+        };
+        format!("{v:.decimals$} {}", c.unit)
     };
     let style = if selected {
         Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
@@ -98,9 +110,15 @@ fn fmt_time(secs: f64) -> String {
 }
 
 fn draw_songs(f: &mut Frame, area: Rect, app: &App) {
-    let [now, input, help] =
-        Layout::vertical([Constraint::Length(4), Constraint::Length(3), Constraint::Min(1)]).areas(area);
+    let [now, input, lists, help] = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Length(3),
+        Constraint::Min(4),
+        Constraint::Length(1),
+    ])
+    .areas(area);
 
+    // Now playing.
     let (pos, dur, playing) = app
         .engine
         .as_ref()
@@ -109,14 +127,40 @@ fn draw_songs(f: &mut Frame, area: Rect, app: &App) {
     let title = match (&app.loading, &app.now_playing) {
         (Some(t), _) => format!("Loading {t}…"),
         (None, Some(t)) => format!("{} {t}", if playing { "▶" } else { "⏸" }),
-        (None, None) => "Nothing loaded".into(),
+        (None, None) => "Nothing playing".into(),
     };
-    let ratio = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+    let key = app.params.get(Param::KeyShift);
+    let mut extras = Vec::new();
+    if key != 0.0 {
+        extras.push(format!("key {key:+.0}"));
+    }
+    if app.params.get(Param::VocalReduction) > 0.0 {
+        extras.push("vocals reduced".into());
+    }
+    if app.songs.mpv.is_some() {
+        extras.push("video".into());
+    }
+    let ratio = if dur > 0.0 {
+        (pos / dur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let block = Block::bordered().title(" Now playing ");
     let inner = block.inner(now);
     f.render_widget(block, now);
     let [t, g] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
-    f.render_widget(Line::raw(title).bold(), t);
+    f.render_widget(
+        Line::from(vec![
+            Span::raw(title).bold(),
+            Span::raw(if extras.is_empty() {
+                String::new()
+            } else {
+                format!("   {}", extras.join(" · "))
+            })
+            .dark_gray(),
+        ]),
+        t,
+    );
     f.render_widget(
         Gauge::default()
             .ratio(ratio)
@@ -125,17 +169,123 @@ fn draw_songs(f: &mut Frame, area: Rect, app: &App) {
         g,
     );
 
-    let (text, style) = match &app.input {
-        Some(t) => (format!("{t}█"), Style::new().fg(ACCENT)),
-        None => ("press o to open a song file".to_string(), Style::new().dark_gray()),
+    // Input line.
+    let (label, text, style) = match &app.input {
+        Some((InputKind::Search, t)) => {
+            (" Search YouTube ", format!("{t}█"), Style::new().fg(ACCENT))
+        }
+        Some((InputKind::File, t)) => {
+            (" Song file path ", format!("{t}█"), Style::new().fg(ACCENT))
+        }
+        None if app.songs.searching => (
+            " Search ",
+            "Searching…".to_string(),
+            Style::new().dark_gray(),
+        ),
+        None => (
+            " Search ",
+            "/ search YouTube or paste a link · o open a local file".to_string(),
+            Style::new().dark_gray(),
+        ),
     };
     f.render_widget(
-        Paragraph::new(Line::styled(text, style)).block(Block::bordered().title(" Song file ")),
+        Paragraph::new(Line::styled(text, style)).block(Block::bordered().title(label)),
         input,
     );
+
+    // Results or library on the left, queue on the right.
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(lists);
+    let s = &app.songs;
+    let focused = |yes: bool| {
+        if yes {
+            Style::new().fg(ACCENT)
+        } else {
+            Style::new()
+        }
+    };
+    let (list_title, rows): (String, Vec<ListItem>) = match s.mode {
+        ListMode::Results => (
+            format!(" Search results ({}) · l library ", s.results.len()),
+            s.results
+                .iter()
+                .map(|h| {
+                    let cached = s.library.iter().any(|c| c.hit.id == h.id);
+                    ListItem::new(Line::from(vec![
+                        Span::raw(if cached { "● " } else { "  " }).fg(Color::Green),
+                        Span::raw(h.title.clone()),
+                        Span::raw(format!(
+                            "  {} {}",
+                            h.duration.map(fmt_time).unwrap_or_default(),
+                            h.channel.clone().unwrap_or_default()
+                        ))
+                        .dark_gray(),
+                    ]))
+                })
+                .collect(),
+        ),
+        ListMode::Library => (
+            format!(" Library, plays offline ({}) · l results ", s.library.len()),
+            s.library
+                .iter()
+                .map(|c| {
+                    ListItem::new(Line::from(vec![
+                        Span::raw(c.hit.title.clone()),
+                        Span::raw(if c.video.is_some() {
+                            ""
+                        } else {
+                            "  (no video)"
+                        })
+                        .dark_gray(),
+                    ]))
+                })
+                .collect(),
+        ),
+    };
+    let mut state = ListState::default().with_selected((s.list_len() > 0).then_some(s.list_sel));
+    f.render_stateful_widget(
+        List::new(rows)
+            .highlight_style(Style::new().bg(Color::DarkGray))
+            .block(
+                Block::bordered()
+                    .title(list_title)
+                    .border_style(focused(s.focus == Focus::List)),
+            ),
+        left,
+        &mut state,
+    );
+
+    let queue_rows: Vec<ListItem> = s
+        .queue
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let status = if q.ready() { "" } else { "  downloading…" };
+            ListItem::new(Line::from(vec![
+                Span::raw(format!("{}. {}", i + 1, q.title)),
+                Span::raw(status).dark_gray(),
+            ]))
+        })
+        .collect();
+    let mut qstate =
+        ListState::default().with_selected((!s.queue.is_empty()).then_some(s.queue_sel));
+    f.render_stateful_widget(
+        List::new(queue_rows)
+            .highlight_style(Style::new().bg(Color::DarkGray))
+            .block(
+                Block::bordered()
+                    .title(format!(" Queue ({}) ", s.queue.len()))
+                    .border_style(focused(s.focus == Focus::Queue)),
+            ),
+        right,
+        &mut qstate,
+    );
+
     f.render_widget(
-        Paragraph::new("o open a file (drag it into the terminal) · space play/pause · [ ] seek 5 s · s stop · +/- key · v vocal reduction")
-            .dark_gray(),
+        Paragraph::new(
+            "Enter queue/play · ←→ list/queue · x remove · n next · s stop · space pause · [ ] seek · +/- key · v vocals",
+        )
+        .dark_gray(),
         help,
     );
 }
@@ -143,9 +293,18 @@ fn draw_songs(f: &mut Frame, area: Rect, app: &App) {
 fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
     let s = &app.settings;
     let rows = [
-        ("Mic", s.mic_device.clone().unwrap_or("System default".into())),
-        ("Singer headphones", s.singer_device.clone().unwrap_or("System default".into())),
-        ("Listener output", s.listener_device.clone().unwrap_or("Off".into())),
+        (
+            "Mic",
+            s.mic_device.clone().unwrap_or("System default".into()),
+        ),
+        (
+            "Singer headphones",
+            s.singer_device.clone().unwrap_or("System default".into()),
+        ),
+        (
+            "Listener output",
+            s.listener_device.clone().unwrap_or("Off".into()),
+        ),
         ("Buffer size", format!("{} frames", s.buffer_frames)),
     ];
     let mut lines: Vec<Line> = rows
@@ -157,7 +316,10 @@ fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 Style::new()
             };
-            Line::from(vec![Span::styled(format!("{k:<20}"), style), Span::styled(v.clone(), style)])
+            Line::from(vec![
+                Span::styled(format!("{k:<20}"), style),
+                Span::styled(v.clone(), style),
+            ])
         })
         .collect();
     lines.push(Line::raw(""));
@@ -173,7 +335,12 @@ fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
         }));
     }
     lines.push(Line::raw(""));
-    lines.push(Line::raw("←/→ change · r restart audio · c measure singer round trip · b measure listener delay").dark_gray());
+    lines.push(
+        Line::raw(
+            "←/→ change · r restart audio · c measure singer round trip · b measure listener delay",
+        )
+        .dark_gray(),
+    );
     lines.push(Line::raw(
         "Use wired headphones for the singer and a wired or USB mic. Pick the Multi-Output Device (Audio MIDI Setup) as the listener output.",
     ).dark_gray());
@@ -188,7 +355,13 @@ fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
 fn meter(label: &str, v: f32) -> Gauge<'_> {
     let db = 20.0 * v.max(1e-5).log10();
     let ratio = ((db + 60.0) / 60.0).clamp(0.0, 1.0) as f64;
-    let color = if v > 0.9 { Color::Red } else if v > 0.5 { Color::Yellow } else { Color::Green };
+    let color = if v > 0.9 {
+        Color::Red
+    } else if v > 0.5 {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
     Gauge::default()
         .label(format!("{label} {db:>5.0} dB"))
         .ratio(ratio)
@@ -226,7 +399,10 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     }
     let lines = vec![
         Line::raw(app.message.clone()).fg(ACCENT),
-        Line::raw(format!("Tab/1-9 switch · ↑↓ select · ←→ adjust · q quit   {info}")).dark_gray(),
+        Line::raw(format!(
+            "Tab/1-9 switch · ↑↓ select · ←→ adjust · q quit   {info}"
+        ))
+        .dark_gray(),
     ];
     f.render_widget(Paragraph::new(lines), area);
 }

@@ -11,11 +11,25 @@ use crate::engine::Engine;
 use crate::engine::calibrate::{self, Target};
 use crate::engine::devices::{self, DeviceList};
 use crate::engine::params::{self, Param, Params};
-use crate::engine::song::{self, Song};
+use crate::engine::song::Song;
+use crate::youtube::{Cached, Hit};
+
+use super::songs::SongsState;
 
 /// Work finished on a background thread.
 pub enum Done {
-    SongLoaded(anyhow::Result<Song>),
+    Search(anyhow::Result<Vec<Hit>>),
+    /// A YouTube download, by video id.
+    Downloaded(String, anyhow::Result<Cached>),
+    /// A decoded song and the video to show with it.
+    SongLoaded(anyhow::Result<Song>, Option<PathBuf>),
+}
+
+/// What the input line is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputKind {
+    Search,
+    File,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,10 +63,11 @@ pub struct App {
     pub setup_sel: usize,
     pub message: String,
     /// Text being typed, when the input line is open.
-    pub input: Option<String>,
+    pub input: Option<(InputKind, String)>,
     pub now_playing: Option<String>,
     pub loading: Option<String>,
-    done_tx: Sender<Done>,
+    pub songs: SongsState,
+    pub(super) done_tx: Sender<Done>,
     done_rx: Receiver<Done>,
 }
 
@@ -77,6 +92,7 @@ impl App {
             input: None,
             now_playing: None,
             loading: None,
+            songs: SongsState::new(),
             done_tx,
             done_rx,
         };
@@ -85,21 +101,32 @@ impl App {
     }
 
     pub fn restart_engine(&mut self) {
+        // The song lives in the engine, so it stops with it.
         self.engine = None;
+        self.now_playing = None;
+        self.songs.mpv = None;
         match Engine::start(&self.settings, self.params.clone()) {
             Ok(e) => {
                 self.message = format!(
-                    "Audio running at {} Hz, {} frames ({:.1} ms per buffer)",
+                    "Audio running at {} Hz, {} frames ({:.1} ms per buffer){}",
                     e.sample_rate,
                     e.buffer_frames,
-                    e.buffer_ms()
+                    e.buffer_ms(),
+                    match e.listener_rate {
+                        Some(r) => format!(", listener output at {r} Hz"),
+                        None => ", no listener output".into(),
+                    }
                 );
                 self.engine = Some(e);
             }
             Err(e) => self.message = format!("Audio not running: {e:#}"),
         }
         // Use the round trip measured earlier for this mic and headphones.
-        if let Some(ms) = self.settings.round_trip_ms.get(&self.settings.round_trip_key()) {
+        if let Some(ms) = self
+            .settings
+            .round_trip_ms
+            .get(&self.settings.round_trip_key())
+        {
             self.params.set(Param::RoundTrip, *ms);
         }
     }
@@ -121,7 +148,9 @@ impl App {
     }
 
     fn collect_calibrations(&mut self) {
-        let Some(engine) = &mut self.engine else { return };
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
         for (target, result) in engine.calibrations.drain(..) {
             match result {
                 Ok(m) => {
@@ -139,7 +168,11 @@ impl App {
                     let _ = self.settings.save();
                     self.message = format!(
                         "{} delay {:.1} ms (spread {:.1} ms, {} of {} clicks) saved",
-                        if target == Target::Singer { "Singer round trip" } else { "Listener" },
+                        if target == Target::Singer {
+                            "Singer round trip"
+                        } else {
+                            "Listener"
+                        },
                         m.delay_ms,
                         m.spread_ms,
                         m.clicks_heard,
@@ -159,17 +192,18 @@ impl App {
             engine.poll();
         }
         self.collect_calibrations();
-        if let Some(engine) = &self.engine {
-            if let Ok(mut errs) = engine.errors.lock() {
-                if let Some(e) = errs.pop() {
-                    self.message = format!("Audio error: {e}");
-                    errs.clear();
-                }
-            }
+        self.songs_tick();
+        if let Some(engine) = &self.engine
+            && let Ok(mut errs) = engine.errors.lock()
+            && let Some(e) = errs.pop()
+        {
+            self.message = format!("Audio error: {e}");
+            errs.clear();
         }
     }
 
     pub fn shutdown(&mut self) {
+        self.songs.mpv = None;
         self.engine = None;
         self.settings.mix = self.params.snapshot();
         let _ = self.settings.save();
@@ -177,38 +211,10 @@ impl App {
 
     fn on_done(&mut self, done: Done) {
         match done {
-            Done::SongLoaded(Ok(song)) => {
-                self.loading = None;
-                let title = song.title.clone();
-                if let Some(engine) = &mut self.engine {
-                    engine.load(Arc::new(song));
-                    engine.play();
-                    self.now_playing = Some(title.clone());
-                    self.message = format!("Playing {title}");
-                } else {
-                    self.message = "Audio is not running; see Setup".into();
-                }
-            }
-            Done::SongLoaded(Err(e)) => {
-                self.loading = None;
-                self.message = format!("Could not load the song: {e:#}");
-            }
+            Done::Search(r) => self.on_search_done(r),
+            Done::Downloaded(id, r) => self.on_downloaded(id, r),
+            Done::SongLoaded(r, video) => self.on_song_loaded(r, video),
         }
-    }
-
-    /// Decodes a song file on a background thread.
-    pub fn load_file(&mut self, path: PathBuf, title: String) {
-        let Some(engine) = &self.engine else {
-            self.message = "Audio is not running; see Setup".into();
-            return;
-        };
-        let rate = engine.sample_rate;
-        let tx = self.done_tx.clone();
-        self.loading = Some(title.clone());
-        self.message = format!("Loading {title}…");
-        std::thread::spawn(move || {
-            let _ = tx.send(Done::SongLoaded(song::load(&path, &title, rate)));
-        });
     }
 
     fn toggle_play(&mut self) {
@@ -229,7 +235,10 @@ impl App {
     }
 
     fn on_input_key(&mut self, key: KeyEvent) {
-        let Some(text) = &mut self.input else { return };
+        let Some((kind, text)) = &mut self.input else {
+            return;
+        };
+        let kind = *kind;
         match key.code {
             KeyCode::Esc => self.input = None,
             KeyCode::Backspace => {
@@ -237,28 +246,14 @@ impl App {
             }
             KeyCode::Char(c) => text.push(c),
             KeyCode::Enter => {
-                let text = self.input.take().unwrap_or_default();
-                self.submit_input(text.trim().to_string());
+                let text = self.input.take().map(|(_, t)| t).unwrap_or_default();
+                let text = text.trim().to_string();
+                match kind {
+                    InputKind::Search => self.submit_search(text),
+                    InputKind::File => self.submit_file(text),
+                }
             }
             _ => {}
-        }
-    }
-
-    fn submit_input(&mut self, text: String) {
-        if text.is_empty() {
-            return;
-        }
-        // Paths dragged into a terminal may be quoted or have escaped spaces.
-        let cleaned = text.trim_matches(|c| c == '\'' || c == '"').replace("\\ ", " ");
-        let path = PathBuf::from(&cleaned);
-        if path.exists() {
-            let title = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or(cleaned.clone());
-            self.load_file(path, title);
-        } else {
-            self.message = format!("No such file: {cleaned}");
         }
     }
 
@@ -272,7 +267,8 @@ impl App {
             KeyCode::Char('-') => self.nudge(Param::KeyShift, -1.0),
             KeyCode::Char('v') => {
                 let on = self.params.get(Param::VocalReduction) > 0.0;
-                self.params.set(Param::VocalReduction, if on { 0.0 } else { 1.0 });
+                self.params
+                    .set(Param::VocalReduction, if on { 0.0 } else { 1.0 });
                 self.message = format!("Vocal reduction {}", if on { "off" } else { "on" });
             }
             KeyCode::Char('[') => self.seek_by(-5.0),
@@ -297,21 +293,6 @@ impl App {
                 }
                 Tab::Setup => self.on_setup_key(key),
             },
-        }
-    }
-
-    fn on_songs_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('o') | KeyCode::Char('/') | KeyCode::Enter => {
-                self.input = Some(String::new())
-            }
-            KeyCode::Char('s') => {
-                if let Some(engine) = &mut self.engine {
-                    engine.unload();
-                }
-                self.now_playing = None;
-            }
-            _ => {}
         }
     }
 
@@ -369,17 +350,25 @@ impl App {
                     0 => {
                         let names: Vec<String> =
                             self.devices.inputs.iter().map(|d| d.name.clone()).collect();
-                        cycle(&mut self.settings.mic_device, &names, fwd, false);
+                        cycle(&mut self.settings.mic_device, &names, fwd);
                     }
                     1 => {
-                        let names: Vec<String> =
-                            self.devices.outputs.iter().map(|d| d.name.clone()).collect();
-                        cycle(&mut self.settings.singer_device, &names, fwd, false);
+                        let names: Vec<String> = self
+                            .devices
+                            .outputs
+                            .iter()
+                            .map(|d| d.name.clone())
+                            .collect();
+                        cycle(&mut self.settings.singer_device, &names, fwd);
                     }
                     2 => {
-                        let names: Vec<String> =
-                            self.devices.outputs.iter().map(|d| d.name.clone()).collect();
-                        cycle(&mut self.settings.listener_device, &names, fwd, true);
+                        let names: Vec<String> = self
+                            .devices
+                            .outputs
+                            .iter()
+                            .map(|d| d.name.clone())
+                            .collect();
+                        cycle(&mut self.settings.listener_device, &names, fwd);
                     }
                     3 => {
                         let sizes = [32u32, 64, 128, 256, 512];
@@ -387,7 +376,11 @@ impl App {
                             .iter()
                             .position(|s| *s == self.settings.buffer_frames)
                             .unwrap_or(2);
-                        let i = if fwd { (i + 1).min(4) } else { i.saturating_sub(1) };
+                        let i = if fwd {
+                            (i + 1).min(4)
+                        } else {
+                            i.saturating_sub(1)
+                        };
                         self.settings.buffer_frames = sizes[i];
                     }
                     _ => {}
@@ -413,11 +406,15 @@ enum Sel {
 }
 
 /// Steps a device choice through None (default / off) and the device names.
-fn cycle(slot: &mut Option<String>, names: &[String], forward: bool, _none_is_off: bool) {
+fn cycle(slot: &mut Option<String>, names: &[String], forward: bool) {
     let mut options: Vec<Option<String>> = vec![None];
     options.extend(names.iter().cloned().map(Some));
     let i = options.iter().position(|o| o == slot).unwrap_or(0);
     let n = options.len();
-    let j = if forward { (i + 1) % n } else { (i + n - 1) % n };
+    let j = if forward {
+        (i + 1) % n
+    } else {
+        (i + n - 1) % n
+    };
     *slot = options[j].clone();
 }

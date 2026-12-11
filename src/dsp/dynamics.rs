@@ -12,12 +12,20 @@ struct Envelope {
 
 impl Envelope {
     fn new(attack_ms: f32, release_ms: f32, rate: f32) -> Self {
-        Self { attack: time_coeff(attack_ms, rate), release: time_coeff(release_ms, rate), value: 0.0 }
+        Self {
+            attack: time_coeff(attack_ms, rate),
+            release: time_coeff(release_ms, rate),
+            value: 0.0,
+        }
     }
     #[inline]
     fn tick(&mut self, x: f32) -> f32 {
         let x = x.abs();
-        let c = if x > self.value { self.attack } else { self.release };
+        let c = if x > self.value {
+            self.attack
+        } else {
+            self.release
+        };
         self.value = c * self.value + (1.0 - c) * x;
         self.value
     }
@@ -53,7 +61,11 @@ impl Gate {
         } else if self.hold_left > 0 {
             self.hold_left -= 1;
         }
-        let (target, c) = if self.hold_left > 0 { (1.0, self.open_coeff) } else { (0.0, self.close_coeff) };
+        let (target, c) = if self.hold_left > 0 {
+            (1.0, self.open_coeff)
+        } else {
+            (0.0, self.close_coeff)
+        };
         self.gain = c * self.gain + (1.0 - c) * target;
         x * self.gain
     }
@@ -66,7 +78,9 @@ pub struct Compressor {
 
 impl Compressor {
     pub fn new(rate: f32) -> Self {
-        Self { env: Envelope::new(5.0, 120.0, rate) }
+        Self {
+            env: Envelope::new(5.0, 120.0, rate),
+        }
     }
 
     #[inline]

@@ -26,8 +26,6 @@ pub struct ListenerOut {
     rx: Consumer<f32>,
     resampler: Async<f32>,
     status: Arc<Status>,
-    /// Ratio between the listener and singer rates.
-    base_ratio: f64,
     /// Frames (at the singer rate) to keep queued.
     target: f64,
     smoothed_fill: f64,
@@ -40,7 +38,12 @@ pub struct ListenerOut {
 }
 
 impl ListenerOut {
-    pub fn new(rx: Consumer<f32>, status: Arc<Status>, in_rate: u32, out_rate: u32) -> Result<Self> {
+    pub fn new(
+        rx: Consumer<f32>,
+        status: Arc<Status>,
+        in_rate: u32,
+        out_rate: u32,
+    ) -> Result<Self> {
         let base_ratio = out_rate as f64 / in_rate as f64;
         let resampler = Async::<f32>::new_poly(
             base_ratio,
@@ -57,7 +60,6 @@ impl ListenerOut {
             rx,
             resampler,
             status,
-            base_ratio,
             target,
             smoothed_fill: target,
             buffering: true,
@@ -127,8 +129,12 @@ impl ListenerOut {
         let error = (self.smoothed_fill - self.target) / self.target;
         // More queued than wanted: produce fewer output frames per input.
         let correction = (-error * 0.002).clamp(-MAX_CORRECTION, MAX_CORRECTION);
-        let _ = self.resampler.set_resample_ratio_relative(1.0 + correction, true);
-        self.status.listener_drift_ppm.set((correction * 1e6) as f32);
+        let _ = self
+            .resampler
+            .set_resample_ratio_relative(1.0 + correction, true);
+        self.status
+            .listener_drift_ppm
+            .set((correction * 1e6) as f32);
     }
 
     /// Resamples the next chunk. Returns false if the queue ran dry.
@@ -142,7 +148,9 @@ impl ListenerOut {
             self.status.listener_underruns.fetch_add(1, Relaxed);
             return false;
         }
-        let Ok(chunk) = self.rx.read_chunk(need * 2) else { return false };
+        let Ok(chunk) = self.rx.read_chunk(need * 2) else {
+            return false;
+        };
         let (a, b) = chunk.as_slices();
         self.input[..a.len()].copy_from_slice(a);
         self.input[a.len()..a.len() + b.len()].copy_from_slice(b);
@@ -154,7 +162,10 @@ impl ListenerOut {
         let Ok(mut output) = InterleavedSlice::new_mut(&mut self.staged, 2, CHUNK) else {
             return false;
         };
-        match self.resampler.process_into_buffer(&input, &mut output, None) {
+        match self
+            .resampler
+            .process_into_buffer(&input, &mut output, None)
+        {
             Ok((_, written)) => {
                 self.staged_pos = 0;
                 self.staged_len = written;
@@ -162,10 +173,6 @@ impl ListenerOut {
             }
             Err(_) => false,
         }
-    }
-
-    pub fn base_ratio(&self) -> f64 {
-        self.base_ratio
     }
 }
 
@@ -198,7 +205,10 @@ mod tests {
             }
         }
         let fill_ms = status.listener_fill_ms.get();
-        assert!((fill_ms - 40.0).abs() < 10.0, "queue drifted to {fill_ms} ms");
+        assert!(
+            (fill_ms - 40.0).abs() < 10.0,
+            "queue drifted to {fill_ms} ms"
+        );
         assert_eq!(status.listener_underruns.load(Relaxed), 0);
         // The listener side must consume about 300 ppm faster.
         let ppm = status.listener_drift_ppm.get();

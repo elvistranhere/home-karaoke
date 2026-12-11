@@ -48,8 +48,21 @@ impl Channel {
         let scale = rate / 44_100.0;
         let len = |n: usize| (((n + spread) as f32) * scale) as usize;
         Self {
-            combs: COMBS.iter().map(|&n| Comb { buf: vec![0.0; len(n)], pos: 0, store: 0.0 }).collect(),
-            allpasses: ALLPASSES.iter().map(|&n| AllPass { buf: vec![0.0; len(n)], pos: 0 }).collect(),
+            combs: COMBS
+                .iter()
+                .map(|&n| Comb {
+                    buf: vec![0.0; len(n)],
+                    pos: 0,
+                    store: 0.0,
+                })
+                .collect(),
+            allpasses: ALLPASSES
+                .iter()
+                .map(|&n| AllPass {
+                    buf: vec![0.0; len(n)],
+                    pos: 0,
+                })
+                .collect(),
         }
     }
 
@@ -73,7 +86,10 @@ pub struct Reverb {
 
 impl Reverb {
     pub fn new(rate: f32) -> Self {
-        Self { left: Channel::new(rate, 0), right: Channel::new(rate, STEREO_SPREAD) }
+        Self {
+            left: Channel::new(rate, 0),
+            right: Channel::new(rate, STEREO_SPREAD),
+        }
     }
 
     /// Mono in, wet stereo out. `size` 0..1 sets the decay time.
@@ -82,7 +98,10 @@ impl Reverb {
         let feedback = 0.7 + 0.28 * size.clamp(0.0, 1.0);
         let damp = 0.3;
         let input = x * 0.015;
-        (self.left.tick(input, feedback, damp), self.right.tick(input, feedback, damp))
+        (
+            self.left.tick(input, feedback, damp),
+            self.right.tick(input, feedback, damp),
+        )
     }
 }
 

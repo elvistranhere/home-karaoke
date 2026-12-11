@@ -51,7 +51,12 @@ impl VoiceChain {
     }
 
     fn update_filters(&mut self, p: &Params) {
-        let want = [p.low_cut.get(), p.eq_low.get(), p.eq_mid.get(), p.eq_high.get()];
+        let want = [
+            p.low_cut.get(),
+            p.eq_low.get(),
+            p.eq_mid.get(),
+            p.eq_high.get(),
+        ];
         if want == self.applied {
             return;
         }
@@ -65,7 +70,14 @@ impl VoiceChain {
 
     /// Processes a block of mic samples. Writes the cleaned dry voice to
     /// `dry` and the echo + reverb to `wet_l` / `wet_r`.
-    pub fn process(&mut self, p: &Params, mic: &[f32], dry: &mut [f32], wet_l: &mut [f32], wet_r: &mut [f32]) {
+    pub fn process(
+        &mut self,
+        p: &Params,
+        mic: &[f32],
+        dry: &mut [f32],
+        wet_l: &mut [f32],
+        wet_r: &mut [f32],
+    ) {
         self.update_filters(p);
         let b = Block {
             gate: p.gate_threshold.get(),

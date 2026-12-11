@@ -1,1 +1,146 @@
 # home-karaoke
+
+A small karaoke app for the Mac terminal. One singer sits at the desk on
+wired headphones and hears their voice with a round trip of about 10 ms.
+Listeners wear Bluetooth headphones and hear the song and the voice mixed,
+with the song held back so the two arrive in sync. Everything runs locally;
+only fetching a new song from YouTube uses the internet.
+
+```
+mic ──► voice chain ─┬──────────────────────────► singer mix ──► wired headphones (~3 ms buffers)
+                     │
+song ─► key, vocals ─┼──► song ──────────────────► singer mix
+                     │
+                     └──► voice ─┐
+song ─► delay by round trip ─────┴─► listener mix ─► ring ─► drift resampler ─► Multi-Output Device (Bluetooth)
+```
+
+The singer sings to the song they hear, so their voice reaches the app one
+round trip late. The listener mix delays the song by that measured round
+trip before adding the voice. Bluetooth then delays both equally, so
+listeners hear the take as it was sung (0.15 to 0.35 s after the singer).
+
+## Setup on the Mac
+
+1. Install the tools:
+
+   ```sh
+   brew install rust yt-dlp ffmpeg mpv     # or rustup for Rust
+   ```
+
+2. Build and run:
+
+   ```sh
+   cargo run --release
+   ```
+
+   The first run asks for microphone access for your terminal app. Allow it
+   (System Settings → Privacy & Security → Microphone).
+
+3. Make the listener output. Open **Audio MIDI Setup**, click **+** →
+   **Create Multi-Output Device**, tick each listener's Bluetooth headphones,
+   choose one as the clock source, and tick **Drift Correction** for the
+   others. Start with two pairs: the built-in Bluetooth may stutter with
+   three or more.
+
+4. In the app's **Setup** tab (key `4`):
+   - **Mic**: a wired or USB mic. Never a Bluetooth headset mic: it drops
+     the link to a low-quality call mode and adds a long delay.
+   - **Singer headphones**: the wired output.
+   - **Listener output**: the Multi-Output Device.
+   - **Buffer size**: 128 frames is about 2.7 ms at 48 kHz. Try 64 if the
+     Mac keeps up without crackles.
+   - Press `r` to restart audio with these settings.
+
+   The mic and the singer output must run at the same sample rate (set both
+   in Audio MIDI Setup, 48 kHz is a good choice). The listener output may
+   differ; the app converts.
+
+5. Calibrate, still in Setup:
+   - `c`: hold one cup of the wired headphones against the mic. Five clicks
+     measure the singer round trip, which sets how far the listener mix
+     holds the song back. It is saved for this mic and headphone pair.
+   - `b`: hold one Bluetooth headphone against the mic to measure that
+     path's delay. It is saved per device for reference (and for matching
+     several pairs in a later version).
+
+   If you use an audio interface with hardware direct monitoring, turn
+   **Dry voice to singer** off in the Mixer: the singer then hears their
+   dry voice from the interface with no delay, and the app adds only the
+   echo and reverb.
+
+## Using it
+
+| Key | Where | Does |
+| --- | --- | --- |
+| `1`–`4`, Tab | anywhere | Songs, Mixer, Effects, Setup |
+| `/` | Songs | search YouTube ("karaoke" is added) or paste a link |
+| `o` | Songs | open a local song file (drag it into the terminal) |
+| Enter | Songs | queue the selected song; on the queue, play it now |
+| `l` | Songs | switch between search results and the offline library |
+| ← → | Songs | move between the list and the queue |
+| `x` | Songs | remove from the queue |
+| `n` / `s` | Songs | next song / stop |
+| Space | anywhere | play / pause |
+| `[` `]` | anywhere | seek 5 s |
+| `+` `-` | anywhere | key up / down a semitone |
+| `v` | anywhere | vocal reduction on / off |
+| ↑ ↓ ← → | Mixer, Effects | pick a control and change it |
+| `p` | Effects | next voice preset (Dry, Room, Hall, Stage, Karaoke echo) |
+| `q` | anywhere | quit (settings and mix are saved) |
+
+Songs from YouTube are saved with their karaoke video (720p, video only) in
+`~/Library/Caches/home-karaoke`, and play offline from the library after
+that. mpv shows the video with no sound; the app pauses, seeks and nudges
+its speed so the picture follows what the singer hears.
+
+Downloading from YouTube may go against YouTube's terms; local song files
+work the same way.
+
+## What is in v1
+
+- **Mixer**: mic, music and master volume for each mix, so the singer can
+  hear more voice than the listeners.
+- **Voice**: noise gate, low cut, 3-band EQ, compressor, echo, reverb.
+  The chain runs once and feeds both mixes.
+- **Song**: key change of ±6 semitones without changing tempo
+  (signalsmith-stretch) and vocal reduction by centre removal above 150 Hz.
+  Centre removal is quick but imperfect: it thins anything else in the
+  middle and does little on mono songs. Karaoke versions sound better.
+
+## How it is built
+
+| Part | Choice |
+| --- | --- |
+| Interface | ratatui + crossterm |
+| Audio in/out | cpal (CoreAudio), fixed buffer for mic and singer |
+| Decoding | symphonia, ffmpeg as a fallback |
+| Resampling | rubato: offline sinc for songs, adjustable polynomial for drift |
+| Key change | signalsmith-stretch |
+| Effects | hand-written (`src/dsp`) |
+| Songs and video | yt-dlp, mpv over JSON IPC |
+
+The singer output callback does all mixing (`src/engine/core.rs`): it pulls
+the mic from a short lock-free ring, runs the voice chain, plays the song
+from memory and pushes the listener mix into a second ring. The listener
+callback (`src/engine/listener.rs`) resamples that ring with a ratio steered
+to keep 40 ms queued, which absorbs clock drift between the devices. The
+audio threads never lock or allocate; songs are freed back on the interface
+thread.
+
+Useful checks:
+
+```sh
+cargo run --release -- --list-devices   # device names as the app sees them
+cargo run --release -- --check-audio    # run the saved setup for 3 s and print levels
+cargo test                              # DSP, alignment, drift and calibration tests
+cargo test --release -- --ignored --nocapture cpu_load
+```
+
+## Later
+
+- One output stream per Bluetooth pair (Windows support, and delaying the
+  faster pairs to match the slowest).
+- Offline AI stem splitting for better vocal removal.
+- Recording each take to WAV.
+- A Tauri window over the same engine.

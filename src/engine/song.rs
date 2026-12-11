@@ -2,12 +2,15 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType, WindowFunction};
+use rubato::{
+    Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
+    WindowFunction,
+};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
@@ -18,8 +21,6 @@ use symphonia::core::meta::MetadataOptions;
 /// A decoded song: interleaved stereo samples at `rate`.
 pub struct Song {
     pub title: String,
-    pub path: PathBuf,
-    pub rate: u32,
     pub samples: Vec<f32>,
 }
 
@@ -40,7 +41,10 @@ pub fn load(path: &Path, title: &str, rate: u32) -> Result<Song> {
     if samples.is_empty() {
         bail!("no audio in {}", path.display());
     }
-    Ok(Song { title: title.to_string(), path: path.to_path_buf(), rate, samples })
+    Ok(Song {
+        title: title.to_string(),
+        samples,
+    })
 }
 
 /// Returns interleaved stereo samples and their sample rate.
@@ -57,7 +61,9 @@ fn decode_symphonia(path: &Path) -> Result<(Vec<f32>, u32)> {
         FormatOptions::default(),
         MetadataOptions::default(),
     )?;
-    let track = format.default_track(TrackType::Audio).context("no audio track")?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .context("no audio track")?;
     let params = track
         .codec_params
         .as_ref()
@@ -91,7 +97,11 @@ fn decode_symphonia(path: &Path) -> Result<(Vec<f32>, u32)> {
         scratch.resize(buf.samples_interleaved(), 0.0);
         buf.copy_to_slice_interleaved(&mut scratch);
         for frame in scratch.chunks(ch) {
-            let (l, r) = if ch == 1 { (frame[0], frame[0]) } else { (frame[0], frame[1]) };
+            let (l, r) = if ch == 1 {
+                (frame[0], frame[0])
+            } else {
+                (frame[0], frame[1])
+            };
             out.push(l);
             out.push(r);
         }
@@ -162,13 +172,19 @@ mod tests {
             .collect();
         let out = resample_stereo(&input, from, to).unwrap();
         let frames = out.len() / 2;
-        assert!((frames as i64 - to as i64).abs() < 64, "got {frames} frames");
+        assert!(
+            (frames as i64 - to as i64).abs() < 64,
+            "got {frames} frames"
+        );
         // Count zero crossings of the left channel in the middle part.
         let left: Vec<f32> = out.chunks(2).map(|f| f[0]).collect();
         let mid = &left[4800..43200];
         let crossings = mid.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
         let expected = freq * mid.len() as f32 / to as f32;
-        assert!((crossings as f32 - expected).abs() <= 2.0, "{crossings} vs {expected}");
+        assert!(
+            (crossings as f32 - expected).abs() <= 2.0,
+            "{crossings} vs {expected}"
+        );
     }
 }
 
@@ -178,7 +194,9 @@ mod file_tests {
     /// folder holding tone.m4a, tone.mp3 and tone.webm (3 s of 440 Hz).
     #[test]
     fn decodes_common_formats() {
-        let Ok(dir) = std::env::var("KARAOKE_TEST_MEDIA") else { return };
+        let Ok(dir) = std::env::var("KARAOKE_TEST_MEDIA") else {
+            return;
+        };
         for ext in ["m4a", "mp3", "webm"] {
             let path = std::path::Path::new(&dir).join(format!("tone.{ext}"));
             let song = super::load(&path, ext, 48_000).unwrap();

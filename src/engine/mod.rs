@@ -15,11 +15,11 @@ use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, Stream, StreamConfig};
 
-use crate::config::Settings;
 use self::core::{Command, MicFeed, Reply, SingerCore};
-use self::song::Song;
 use self::params::Params;
+use self::song::Song;
 use self::status::Status;
+use crate::config::Settings;
 
 /// Running audio streams. Dropping it stops the audio.
 pub struct Engine {

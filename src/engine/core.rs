@@ -9,11 +9,11 @@ use std::sync::atomic::Ordering::Relaxed;
 use rtrb::{Consumer, Producer};
 
 use super::calibrate::{self, Job, Target};
-use crate::dsp::song_fx::{KeyShift, VocalReducer};
-use crate::dsp::voice::VoiceChain;
 use super::params::{Params, db_to_gain};
 use super::song::Song;
 use super::status::{Status, publish_peak};
+use crate::dsp::song_fx::{KeyShift, VocalReducer};
+use crate::dsp::voice::VoiceChain;
 
 /// Messages from the interface to the audio thread.
 pub enum Command {
@@ -46,7 +46,11 @@ pub struct DelayLine {
 impl DelayLine {
     pub fn new(max_frames: usize) -> Self {
         let len = max_frames + MAX_BLOCK + 1;
-        Self { l: vec![0.0; len], r: vec![0.0; len], write: 0 }
+        Self {
+            l: vec![0.0; len],
+            r: vec![0.0; len],
+            write: 0,
+        }
     }
 
     pub fn max_delay(&self) -> usize {
@@ -70,11 +74,19 @@ pub struct SongPlayer {
     song: Option<Arc<Song>>,
     pos: usize,
     playing: bool,
+    /// Silence to play after the last frame so the song effects' delay
+    /// drains and the end of the song is heard.
+    tail: usize,
 }
 
 impl SongPlayer {
     pub fn new() -> Self {
-        Self { song: None, pos: 0, playing: false }
+        Self {
+            song: None,
+            pos: 0,
+            playing: false,
+            tail: 0,
+        }
     }
 
     /// Writes the next `l.len()` frames. Silence when paused or past the end.
@@ -86,14 +98,16 @@ impl SongPlayer {
             return;
         }
         let total = song.frames();
-        let n = l.len().min(total.saturating_sub(self.pos));
-        let src = &song.samples[self.pos * 2..(self.pos + n) * 2];
+        let start = self.pos.min(total);
+        let n = l.len().min(total - start);
+        let src = &song.samples[start * 2..(start + n) * 2];
         for (i, f) in src.chunks_exact(2).enumerate() {
             l[i] = f[0];
             r[i] = f[1];
         }
-        self.pos += n;
-        if self.pos >= total {
+        self.pos += l.len();
+        if self.pos >= total + self.tail {
+            self.pos = total + self.tail;
             self.playing = false;
         }
     }
@@ -114,7 +128,11 @@ pub struct MicFeed {
 
 impl MicFeed {
     pub fn new(rx: Consumer<f32>, buffer_frames: usize) -> Self {
-        Self { rx, cushion: buffer_frames, started: false }
+        Self {
+            rx,
+            cushion: buffer_frames,
+            started: false,
+        }
     }
 
     /// Fills `out` with the next mic samples. Returns false on underrun
@@ -236,7 +254,8 @@ impl SingerCore {
                 Command::Pause => self.player.playing = false,
                 Command::Seek(frame) => {
                     let total = self.player.song.as_ref().map_or(0, |s| s.frames());
-                    self.player.pos = frame.min(total);
+                    // Seek to what the singer will hear, ahead of the shifter's delay.
+                    self.player.pos = (frame + self.key_shift.latency()).min(total);
                     self.key_shift.reset();
                 }
                 Command::Calibrate(job) => {
@@ -283,16 +302,20 @@ impl SingerCore {
             }
             job.written = (start + n).min(job.recorded.len());
             calibrating = Some(job.target);
-            if job.done() {
-                if let Some(job) = self.calibration.take() {
-                    let _ = self.replies.push(Reply::Calibrated(job));
-                }
+            if job.done()
+                && let Some(job) = self.calibration.take()
+            {
+                let _ = self.replies.push(Reply::Calibrated(job));
             }
         }
         if let Some(target) = calibrating {
             let mut peak = 0f32;
             for (i, frame) in out.chunks_mut(channels).enumerate() {
-                let c = if target == Target::Singer { click[i] } else { 0.0 };
+                let c = if target == Target::Singer {
+                    click[i]
+                } else {
+                    0.0
+                };
                 peak = peak.max(c.abs());
                 write_frame(frame, c, c);
             }
@@ -307,7 +330,11 @@ impl SingerCore {
             return;
         }
 
-        let (dry, wet_l, wet_r) = (&mut self.dry[..n], &mut self.wet_l[..n], &mut self.wet_r[..n]);
+        let (dry, wet_l, wet_r) = (
+            &mut self.dry[..n],
+            &mut self.wet_l[..n],
+            &mut self.wet_r[..n],
+        );
         self.voice.process(p, mic, dry, wet_l, wet_r);
         let (song_l, song_r) = (&mut self.song_l[..n], &mut self.song_r[..n]);
         self.player.render(song_l, song_r);
@@ -321,8 +348,13 @@ impl SingerCore {
         // Report the position of what the singer hears now, which trails
         // the player by the key shifter's delay.
         let latency = self.key_shift.latency();
+        self.player.tail = latency;
+        let total = self.player.song.as_ref().map_or(0, |s| s.frames());
         self.status.song_latency.store(latency as u32, Relaxed);
-        self.status.position.store(self.player.pos.saturating_sub(latency) as u64, Relaxed);
+        self.status.position.store(
+            self.player.pos.saturating_sub(latency).min(total) as u64,
+            Relaxed,
+        );
         self.status.playing.store(self.player.playing, Relaxed);
 
         let master = db_to_gain(p.master_singer.get());
@@ -330,7 +362,11 @@ impl SingerCore {
         let music_gain = db_to_gain(p.music_singer.get()) * master;
         // With hardware direct monitoring the singer already hears the dry
         // voice with zero delay, so only the effects are added.
-        let dry_gain = if p.singer_dry_voice.get() >= 0.5 { 1.0 } else { 0.0 };
+        let dry_gain = if p.singer_dry_voice.get() >= 0.5 {
+            1.0
+        } else {
+            0.0
+        };
         let mut peak = 0f32;
         for (i, frame) in out.chunks_mut(channels).enumerate() {
             let v = dry[i] * dry_gain;
@@ -421,7 +457,13 @@ mod tests {
 
     /// Runs the singer core with its output fed back to the mic after
     /// `path` frames, as if a headphone cup were held to the mic.
-    pub(crate) fn loopback(core: &mut SingerCore, mic_tx: &mut Producer<f32>, path: &mut std::collections::VecDeque<f32>, blocks: usize, block: usize) -> Vec<f32> {
+    pub(crate) fn loopback(
+        core: &mut SingerCore,
+        mic_tx: &mut Producer<f32>,
+        path: &mut std::collections::VecDeque<f32>,
+        blocks: usize,
+        block: usize,
+    ) -> Vec<f32> {
         let mut all = Vec::new();
         let mut out = vec![0.0f32; block * 2];
         for _ in 0..blocks {
@@ -458,7 +500,12 @@ mod tests {
         // 7 ms of air and converter delay on top of the buffering.
         let mut path: std::collections::VecDeque<f32> = std::iter::repeat_n(0.0, 336).collect();
         loopback(&mut core, &mut mic_tx, &mut path, 20, block);
-        cmd_tx.push(Command::Calibrate(Box::new(Job::new(Target::Singer, 48_000)))).unwrap();
+        cmd_tx
+            .push(Command::Calibrate(Box::new(Job::new(
+                Target::Singer,
+                48_000,
+            ))))
+            .unwrap();
         let mut job = None;
         for _ in 0..1000 {
             loopback(&mut core, &mut mic_tx, &mut path, 1, block);
@@ -471,7 +518,10 @@ mod tests {
         // In lockstep the mic ring is drained every block, so the
         // measurement is exactly the simulated path.
         let expected_ms = 336.0 / 48.0;
-        assert!((m.delay_ms - expected_ms).abs() < 0.1, "{m:?} vs {expected_ms}");
+        assert!(
+            (m.delay_ms - expected_ms).abs() < 0.1,
+            "{m:?} vs {expected_ms}"
+        );
     }
 
     /// Plays a song with one short burst through a loopback, returns the
@@ -508,7 +558,10 @@ mod tests {
             samples[(4800 + i) * 2] = s;
             samples[(4800 + i) * 2 + 1] = s;
         }
-        let song = Song { title: "beat".into(), path: "beat".into(), rate: 48_000, samples };
+        let song = Song {
+            title: "beat".into(),
+            samples,
+        };
         cmd_tx.push(Command::Load(Arc::new(song))).unwrap();
         cmd_tx.push(Command::Play).unwrap();
         let mut path: std::collections::VecDeque<f32> =
@@ -522,7 +575,9 @@ mod tests {
     }
 
     fn onset(v: &[f32], threshold: f32) -> usize {
-        v.iter().position(|s| s.abs() > threshold).expect("signal present")
+        v.iter()
+            .position(|s| s.abs() > threshold)
+            .expect("signal present")
     }
 
     #[test]
@@ -543,7 +598,49 @@ mod tests {
         assert_eq!(song_at, heard + 336);
         // ...so the voice (singing along to what the singer heard) lands on
         // it, give or take the noise gate opening (under 1 ms).
-        assert!(voice_at.abs_diff(song_at) <= 48, "song {song_at}, voice {voice_at}");
+        assert!(
+            voice_at.abs_diff(song_at) <= 48,
+            "song {song_at}, voice {voice_at}"
+        );
+    }
+
+    #[test]
+    fn song_end_is_reported_after_the_effects_delay_drains() {
+        let (_mic_tx, mic_rx) = rtrb::RingBuffer::<f32>::new(64);
+        let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<Command>::new(8);
+        let (reply_tx, _r) = rtrb::RingBuffer::<Reply>::new(8);
+        let status = Arc::new(Status::default());
+        let mut core = SingerCore::new(
+            Arc::new(Params::default()),
+            status.clone(),
+            MicFeed::new(mic_rx, 16),
+            cmd_rx,
+            reply_tx,
+            None,
+            48_000,
+        );
+        let frames = 4800;
+        let samples = vec![0.25f32; frames * 2];
+        cmd_tx
+            .push(Command::Load(Arc::new(Song {
+                title: "x".into(),
+                samples,
+            })))
+            .unwrap();
+        cmd_tx.push(Command::Play).unwrap();
+        let mut out = vec![0.0f32; 256];
+        let mut last_loud = 0;
+        for b in 0..200 {
+            core.process(&mut out, 2);
+            if out.iter().any(|s| s.abs() > 0.01) {
+                last_loud = b;
+            }
+        }
+        assert!(!status.playing());
+        assert_eq!(status.position.load(Relaxed), frames as u64);
+        // The song's last frames were heard, not stuck in the delay.
+        let heard_until = (last_loud + 1) * 128;
+        assert!(heard_until >= frames, "{heard_until}");
     }
 
     #[test]
@@ -576,9 +673,24 @@ mod bench {
         let params = Arc::new(Params::default());
         params.key_shift.set(3.0);
         params.vocal_reduction.set(1.0);
-        let mut core = SingerCore::new(params, Arc::new(Status::default()), MicFeed::new(mic_rx, block), cmd_rx, reply_tx, Some(listener_tx), 48_000);
-        let samples: Vec<f32> = (0..48_000 * 20).map(|i| ((i as f32) * 0.01).sin() * 0.3).collect();
-        cmd_tx.push(Command::Load(Arc::new(Song { title: "x".into(), path: "x".into(), rate: 48_000, samples }))).unwrap();
+        let mut core = SingerCore::new(
+            params,
+            Arc::new(Status::default()),
+            MicFeed::new(mic_rx, block),
+            cmd_rx,
+            reply_tx,
+            Some(listener_tx),
+            48_000,
+        );
+        let samples: Vec<f32> = (0..48_000 * 20)
+            .map(|i| ((i as f32) * 0.01).sin() * 0.3)
+            .collect();
+        cmd_tx
+            .push(Command::Load(Arc::new(Song {
+                title: "x".into(),
+                samples,
+            })))
+            .unwrap();
         cmd_tx.push(Command::Play).unwrap();
         let mut out = vec![0.0f32; block * 2];
         let secs = 10.0;
@@ -592,6 +704,9 @@ mod bench {
             while listener_rx.pop().is_ok() {}
         }
         let used = t.elapsed().as_secs_f32();
-        println!("processed {secs} s of audio in {used:.3} s: {:.1}% of one core", used / secs * 100.0);
+        println!(
+            "processed {secs} s of audio in {used:.3} s: {:.1}% of one core",
+            used / secs * 100.0
+        );
     }
 }

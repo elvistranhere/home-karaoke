@@ -1,0 +1,392 @@
+//! The Songs screen: YouTube search, the offline library, the queue, and
+//! the mpv video window.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent};
+
+use super::app::{App, Done, InputKind};
+use crate::config;
+use crate::engine::song;
+use crate::mpv::Mpv;
+use crate::youtube::{self, Cached, Hit};
+
+#[derive(Debug, Clone)]
+pub enum Source {
+    Local(PathBuf),
+    YouTube(Hit),
+    Cached(Cached),
+}
+
+#[derive(Debug, Clone)]
+pub struct QueueItem {
+    pub title: String,
+    pub source: Source,
+}
+
+impl QueueItem {
+    pub fn ready(&self) -> bool {
+        !matches!(self.source, Source::YouTube(_))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListMode {
+    Results,
+    Library,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    List,
+    Queue,
+}
+
+/// Everything the Songs screen keeps.
+pub struct SongsState {
+    pub results: Vec<Hit>,
+    pub library: Vec<Cached>,
+    pub queue: Vec<QueueItem>,
+    pub mode: ListMode,
+    pub focus: Focus,
+    pub list_sel: usize,
+    pub queue_sel: usize,
+    pub searching: bool,
+    pub downloading: Vec<String>,
+    /// Video id to start as soon as its download finishes.
+    pub play_when_ready: Option<String>,
+    pub mpv: Option<Mpv>,
+    pub last_sync: Instant,
+}
+
+impl SongsState {
+    pub fn new() -> Self {
+        let library = youtube::library(&config::cache_dir());
+        Self {
+            mode: if library.is_empty() {
+                ListMode::Results
+            } else {
+                ListMode::Library
+            },
+            results: Vec::new(),
+            library,
+            queue: Vec::new(),
+            focus: Focus::List,
+            list_sel: 0,
+            queue_sel: 0,
+            searching: false,
+            downloading: Vec::new(),
+            play_when_ready: None,
+            mpv: None,
+            last_sync: Instant::now(),
+        }
+    }
+
+    pub fn list_len(&self) -> usize {
+        match self.mode {
+            ListMode::Results => self.results.len(),
+            ListMode::Library => self.library.len(),
+        }
+    }
+
+    fn selected_item(&self) -> Option<QueueItem> {
+        match self.mode {
+            ListMode::Results => self.results.get(self.list_sel).map(|h| {
+                // Already downloaded? Use the cached copy.
+                match self.library.iter().find(|c| c.hit.id == h.id) {
+                    Some(c) => QueueItem {
+                        title: h.title.clone(),
+                        source: Source::Cached(c.clone()),
+                    },
+                    None => QueueItem {
+                        title: h.title.clone(),
+                        source: Source::YouTube(h.clone()),
+                    },
+                }
+            }),
+            ListMode::Library => self.library.get(self.list_sel).map(|c| QueueItem {
+                title: c.hit.title.clone(),
+                source: Source::Cached(c.clone()),
+            }),
+        }
+    }
+}
+
+impl App {
+    pub(super) fn on_songs_key(&mut self, key: KeyEvent) {
+        let s = &mut self.songs;
+        match key.code {
+            KeyCode::Char('/') => self.input = Some((InputKind::Search, String::new())),
+            KeyCode::Char('o') => self.input = Some((InputKind::File, String::new())),
+            KeyCode::Char('l') => {
+                s.mode = match s.mode {
+                    ListMode::Results => ListMode::Library,
+                    ListMode::Library => ListMode::Results,
+                };
+                s.list_sel = 0;
+                s.focus = Focus::List;
+            }
+            KeyCode::Left => s.focus = Focus::List,
+            KeyCode::Right => s.focus = Focus::Queue,
+            KeyCode::Up | KeyCode::Down => {
+                let down = key.code == KeyCode::Down;
+                let list_len = s.list_len();
+                let (sel, len) = match s.focus {
+                    Focus::List => (&mut s.list_sel, list_len),
+                    Focus::Queue => (&mut s.queue_sel, s.queue.len()),
+                };
+                if len > 0 {
+                    *sel = if down {
+                        (*sel + 1) % len
+                    } else {
+                        (*sel + len - 1) % len
+                    };
+                }
+            }
+            KeyCode::Enter => match s.focus {
+                Focus::List => {
+                    if let Some(item) = s.selected_item() {
+                        self.enqueue(item);
+                    }
+                }
+                Focus::Queue => {
+                    if s.queue_sel < s.queue.len() {
+                        let item = s.queue.remove(s.queue_sel);
+                        s.queue_sel = s.queue_sel.min(s.queue.len().saturating_sub(1));
+                        self.play_item(item);
+                    }
+                }
+            },
+            KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
+                if s.focus == Focus::Queue && s.queue_sel < s.queue.len() {
+                    s.queue.remove(s.queue_sel);
+                    s.queue_sel = s.queue_sel.min(s.queue.len().saturating_sub(1));
+                }
+            }
+            KeyCode::Char('n') => self.play_next(),
+            KeyCode::Char('s') => self.stop(),
+            _ => {}
+        }
+    }
+
+    pub(super) fn submit_search(&mut self, query: String) {
+        if query.is_empty() {
+            return;
+        }
+        self.songs.searching = true;
+        self.message = format!("Searching YouTube for “{query}”…");
+        let tx = self.done_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::Search(youtube::search(&query)));
+        });
+    }
+
+    pub(super) fn submit_file(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        // Paths dragged into a terminal may be quoted or have escaped spaces.
+        let cleaned = text
+            .trim_matches(|c| c == '\'' || c == '"')
+            .replace("\\ ", " ");
+        let path = PathBuf::from(&cleaned);
+        if !path.exists() {
+            self.message = format!("No such file: {cleaned}");
+            return;
+        }
+        let title = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or(cleaned.clone());
+        self.enqueue(QueueItem {
+            title,
+            source: Source::Local(path),
+        });
+    }
+
+    /// Adds a song to the queue, starts its download, and plays it right
+    /// away if nothing else is playing.
+    fn enqueue(&mut self, item: QueueItem) {
+        if let Source::YouTube(hit) = &item.source {
+            self.start_download(hit.clone());
+        }
+        self.message = format!("Queued {}", item.title);
+        self.songs.queue.push(item);
+        if self.now_playing.is_none() && self.loading.is_none() {
+            self.play_next();
+        }
+    }
+
+    fn start_download(&mut self, hit: Hit) {
+        if self.songs.downloading.contains(&hit.id) {
+            return;
+        }
+        self.songs.downloading.push(hit.id.clone());
+        let tx = self.done_tx.clone();
+        std::thread::spawn(move || {
+            let result = youtube::download(&hit, &config::cache_dir());
+            let _ = tx.send(Done::Downloaded(hit.id, result));
+        });
+    }
+
+    pub(super) fn play_next(&mut self) {
+        if self.songs.queue.is_empty() {
+            self.message = "The queue is empty".into();
+            return;
+        }
+        let item = self.songs.queue.remove(0);
+        self.play_item(item);
+    }
+
+    fn play_item(&mut self, item: QueueItem) {
+        match item.source {
+            Source::Local(path) => self.load_song(path, item.title, None),
+            Source::Cached(c) => self.load_song(c.audio, item.title, c.video),
+            Source::YouTube(hit) => {
+                self.message = format!("Downloading {}… it starts when ready", item.title);
+                self.loading = Some(item.title.clone());
+                self.songs.play_when_ready = Some(hit.id.clone());
+                self.start_download(hit);
+            }
+        }
+    }
+
+    /// Decodes a song on a background thread; `video` opens with it.
+    fn load_song(&mut self, path: PathBuf, title: String, video: Option<PathBuf>) {
+        let Some(engine) = &self.engine else {
+            self.message = "Audio is not running; see Setup".into();
+            return;
+        };
+        let rate = engine.sample_rate;
+        let tx = self.done_tx.clone();
+        self.loading = Some(title.clone());
+        self.message = format!("Loading {title}…");
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::SongLoaded(song::load(&path, &title, rate), video));
+        });
+    }
+
+    pub(super) fn on_search_done(&mut self, result: anyhow::Result<Vec<Hit>>) {
+        self.songs.searching = false;
+        match result {
+            Ok(hits) => {
+                self.message = format!("{} results · Enter adds to the queue", hits.len());
+                self.songs.results = hits;
+                self.songs.mode = ListMode::Results;
+                self.songs.focus = Focus::List;
+                self.songs.list_sel = 0;
+            }
+            Err(e) => self.message = format!("Search failed: {e:#}"),
+        }
+    }
+
+    pub(super) fn on_downloaded(&mut self, id: String, result: anyhow::Result<Cached>) {
+        self.songs.downloading.retain(|d| *d != id);
+        let play_now = self.songs.play_when_ready.as_deref() == Some(id.as_str());
+        match result {
+            Ok(cached) => {
+                for item in &mut self.songs.queue {
+                    if matches!(&item.source, Source::YouTube(h) if h.id == id) {
+                        item.source = Source::Cached(cached.clone());
+                    }
+                }
+                self.songs.library = youtube::library(&config::cache_dir());
+                if play_now {
+                    self.songs.play_when_ready = None;
+                    let title = cached.hit.title.clone();
+                    self.load_song(cached.audio, title, cached.video);
+                } else {
+                    self.message = format!("Downloaded {}", cached.hit.title);
+                }
+            }
+            Err(e) => {
+                self.songs
+                    .queue
+                    .retain(|i| !matches!(&i.source, Source::YouTube(h) if h.id == id));
+                if play_now {
+                    self.songs.play_when_ready = None;
+                    self.loading = None;
+                }
+                self.message = format!("Download failed: {e:#}");
+            }
+        }
+    }
+
+    pub(super) fn on_song_loaded(
+        &mut self,
+        result: anyhow::Result<song::Song>,
+        video: Option<PathBuf>,
+    ) {
+        self.loading = None;
+        let song = match result {
+            Ok(s) => s,
+            Err(e) => {
+                self.message = format!("Could not load the song: {e:#}");
+                return;
+            }
+        };
+        let Some(engine) = &mut self.engine else {
+            self.message = "Audio is not running; see Setup".into();
+            return;
+        };
+        let title = song.title.clone();
+        engine.load(Arc::new(song));
+        self.songs.mpv = None;
+        if let Some(video) = video {
+            match Mpv::open(&video, &title) {
+                Ok(m) => self.songs.mpv = Some(m),
+                Err(e) => self.message = format!("No video: {e:#}"),
+            }
+        }
+        engine.play();
+        self.now_playing = Some(title.clone());
+        if self.songs.mpv.is_some() || !self.message.starts_with("No video") {
+            self.message = format!("Playing {title}");
+        }
+    }
+
+    pub(super) fn stop(&mut self) {
+        if let Some(engine) = &mut self.engine {
+            engine.unload();
+        }
+        self.songs.mpv = None;
+        self.now_playing = None;
+    }
+
+    /// Advances the queue at the end of a song and keeps the video in step.
+    pub(super) fn songs_tick(&mut self) {
+        let Some(engine) = &self.engine else { return };
+        let (pos, dur, playing) = (
+            engine.status.seconds(),
+            engine.status.duration(),
+            engine.status.playing(),
+        );
+        if self.now_playing.is_some()
+            && self.loading.is_none()
+            && !playing
+            && dur > 0.0
+            && pos >= dur - 0.05
+        {
+            self.now_playing = None;
+            self.songs.mpv = None;
+            if !self.songs.queue.is_empty() {
+                self.play_next();
+            } else {
+                self.message = "End of the queue".into();
+            }
+            return;
+        }
+        if self.songs.last_sync.elapsed() >= Duration::from_millis(200) {
+            self.songs.last_sync = Instant::now();
+            if let Some(mpv) = &mut self.songs.mpv {
+                if mpv.alive() {
+                    mpv.sync(pos, playing);
+                } else {
+                    self.songs.mpv = None;
+                }
+            }
+        }
+    }
+}

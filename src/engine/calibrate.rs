@@ -22,7 +22,11 @@ const CLICK_LEN: usize = 16;
 #[inline]
 pub fn click_sample(pos_in_window: usize) -> f32 {
     if pos_in_window < CLICK_LEN {
-        if (pos_in_window / 8) % 2 == 0 { 0.8 } else { -0.8 }
+        if (pos_in_window / 8).is_multiple_of(2) {
+            0.8
+        } else {
+            -0.8
+        }
     } else {
         0.0
     }
@@ -48,7 +52,13 @@ impl Job {
             Target::Listener => 1.2,
         };
         let window = (window_secs * rate as f32) as usize;
-        Self { target, window, recorded: vec![0.0; window * CLICKS], written: 0, rate }
+        Self {
+            target,
+            window,
+            recorded: vec![0.0; window * CLICKS],
+            written: 0,
+            rate,
+        }
     }
 
     pub fn done(&self) -> bool {
@@ -66,11 +76,7 @@ pub struct Measurement {
 
 /// Finds the delay in each window and returns the median.
 pub fn analyse(job: &Job) -> Result<Measurement, String> {
-    let mut delays: Vec<usize> = job
-        .recorded
-        .chunks(job.window)
-        .filter_map(onset)
-        .collect();
+    let mut delays: Vec<usize> = job.recorded.chunks(job.window).filter_map(onset).collect();
     if delays.len() < CLICKS.div_ceil(2) {
         return Err(format!(
             "heard only {} of {} clicks; hold the headphone against the mic and turn the volume up",
@@ -118,7 +124,11 @@ mod tests {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let noise = ((seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5) * 0.002;
             let w = k % job.window;
-            let click = if w >= delay { click_sample(w - delay) } else { 0.0 };
+            let click = if w >= delay {
+                click_sample(w - delay)
+            } else {
+                0.0
+            };
             job.recorded[k] = click * gain + noise;
         }
         job.written = job.recorded.len();

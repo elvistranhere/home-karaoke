@@ -52,7 +52,9 @@ pub fn list() -> Result<DeviceList> {
 pub fn find_input(name: Option<&str>) -> Result<Device> {
     let host = cpal::default_host();
     match name {
-        None => host.default_input_device().context("no default input device"),
+        None => host
+            .default_input_device()
+            .context("no default input device"),
         Some(name) => host
             .input_devices()?
             .find(|d| d.to_string() == name)
@@ -63,7 +65,9 @@ pub fn find_input(name: Option<&str>) -> Result<Device> {
 pub fn find_output(name: Option<&str>) -> Result<Device> {
     let host = cpal::default_host();
     match name {
-        None => host.default_output_device().context("no default output device"),
+        None => host
+            .default_output_device()
+            .context("no default output device"),
         Some(name) => host
             .output_devices()?
             .find(|d| d.to_string() == name)

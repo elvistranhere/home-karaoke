@@ -96,7 +96,8 @@ impl KeyShift {
             self.input[i * 2] = l[i];
             self.input[i * 2 + 1] = r[i];
         }
-        self.stretch.process(&self.input[..n * 2], &mut self.output[..n * 2]);
+        self.stretch
+            .process(&self.input[..n * 2], &mut self.output[..n * 2]);
         for i in 0..n {
             l[i] = self.output[i * 2];
             r[i] = self.output[i * 2 + 1];
@@ -119,8 +120,9 @@ mod tests {
         let mut k = KeyShift::new(rate, 512);
         let mut out = Vec::new();
         for b in 0..200 {
-            let mut l: Vec<f32> =
-                (0..512).map(|i| (2.0 * PI * 300.0 * (b * 512 + i) as f32 / rate as f32).sin() * 0.5).collect();
+            let mut l: Vec<f32> = (0..512)
+                .map(|i| (2.0 * PI * 300.0 * (b * 512 + i) as f32 / rate as f32).sin() * 0.5)
+                .collect();
             let mut r = l.clone();
             k.process(&mut l, &mut r, 12.0);
             out.extend_from_slice(&l);

@@ -24,7 +24,10 @@ pub enum Kind {
 
 impl Biquad {
     pub fn new(kind: Kind, freq: f32, q: f32, rate: f32) -> Self {
-        let mut f = Self { b0: 1.0, ..Default::default() };
+        let mut f = Self {
+            b0: 1.0,
+            ..Default::default()
+        };
         f.set(kind, freq, q, rate);
         f
     }
@@ -95,6 +98,7 @@ impl Biquad {
         y
     }
 
+    #[cfg(test)]
     pub fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;

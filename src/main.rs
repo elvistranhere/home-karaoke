@@ -3,7 +3,9 @@
 mod config;
 mod dsp;
 mod engine;
+mod mpv;
 mod ui;
+mod youtube;
 
 use anyhow::Result;
 

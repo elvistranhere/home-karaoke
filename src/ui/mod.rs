@@ -2,6 +2,7 @@
 
 mod app;
 mod draw;
+mod songs;
 
 use std::time::Duration;
 
@@ -15,12 +16,11 @@ pub fn run() -> Result<()> {
         while !app.quit {
             app.tick();
             terminal.draw(|f| draw::draw(f, &mut app))?;
-            if event::poll(Duration::from_millis(50))? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press {
-                        app.on_key(key);
-                    }
-                }
+            if event::poll(Duration::from_millis(50))?
+                && let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                app.on_key(key);
             }
         }
         Ok(())

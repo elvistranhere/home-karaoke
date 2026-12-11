@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install ffmpeg
+      - name: Make test media
+        run: |
+          mkdir -p "$RUNNER_TEMP/media"
+          for ext in m4a mp3 webm; do
+            ffmpeg -v error -y -f lavfi -i "sine=frequency=440:duration=3:sample_rate=44100" -ac 2 "$RUNNER_TEMP/media/tone.$ext"
+          done
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+        env:
+          KARAOKE_TEST_MEDIA: ${{ runner.temp }}/media

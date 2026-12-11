@@ -51,10 +51,17 @@ mod tests {
     #[test]
     fn repeats_after_the_echo_time() {
         let mut e = Echo::new(1000.0, 48_000.0);
-        let out: Vec<f32> = (0..48_000).map(|i| e.tick(if i == 0 { 1.0 } else { 0.0 }, 100.0, 0.5)).collect();
+        let out: Vec<f32> = (0..48_000)
+            .map(|i| e.tick(if i == 0 { 1.0 } else { 0.0 }, 100.0, 0.5))
+            .collect();
         let first = out.iter().position(|s| s.abs() > 0.1).unwrap();
         assert!((first as i32 - 4800).abs() <= 1, "{first}");
-        let second = out[first + 10..].iter().position(|s| s.abs() > 0.02).unwrap() + first + 10;
+        let second = out[first + 10..]
+            .iter()
+            .position(|s| s.abs() > 0.02)
+            .unwrap()
+            + first
+            + 10;
         assert!((second as i32 - 9600).abs() <= 3, "{second}");
     }
 }
