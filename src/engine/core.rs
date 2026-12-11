@@ -181,6 +181,8 @@ pub struct SingerCore {
     calibration: Option<Box<Job>>,
     /// Ring to the listener output, if one is open.
     listener: Option<Producer<f32>>,
+    /// Lossy tap of (song, voice) frames for the interface's visualizer.
+    scope: Option<Producer<f32>>,
     song_delay: DelayLine,
     rate: u32,
     voice: VoiceChain,
@@ -208,6 +210,7 @@ impl SingerCore {
     ) -> Self {
         Self {
             listener,
+            scope: None,
             // Up to 200 ms of round trip, the slider's limit.
             song_delay: DelayLine::new(rate as usize / 5),
             rate,
@@ -229,6 +232,11 @@ impl SingerCore {
             song_r: vec![0.0; MAX_BLOCK],
             click: vec![0.0; MAX_BLOCK],
         }
+    }
+
+    /// Sends interleaved (song, voice) frames to the visualizer.
+    pub fn set_scope(&mut self, tx: Producer<f32>) {
+        self.scope = Some(tx);
     }
 
     fn handle_commands(&mut self) {
@@ -271,6 +279,9 @@ impl SingerCore {
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
         self.handle_commands();
         let channels = channels.max(1);
+        self.status
+            .singer_frames
+            .fetch_add((out.len() / channels) as u64, Relaxed);
         for chunk in out.chunks_mut(MAX_BLOCK * channels) {
             self.process_block(chunk, channels);
         }
@@ -376,6 +387,22 @@ impl SingerCore {
             write_frame(frame, l, r);
         }
         publish_peak(&self.status.singer_peak, peak);
+
+        // Visualizer tap. Drops frames if the interface is not reading.
+        if let Some(tx) = &mut self.scope {
+            let n_fit = (tx.slots() / 2).min(n);
+            if let Ok(mut chunk) = tx.write_chunk(n_fit * 2) {
+                let (a, b) = chunk.as_mut_slices();
+                let mut it = a.iter_mut().chain(b.iter_mut());
+                for i in 0..n_fit {
+                    if let (Some(x), Some(y)) = (it.next(), it.next()) {
+                        *x = 0.5 * (song_l[i] + song_r[i]);
+                        *y = dry[i] + 0.5 * (wet_l[i] + wet_r[i]);
+                    }
+                }
+                chunk.commit_all();
+            }
+        }
 
         // Listener mix: the voice arrives one round trip after the singer
         // heard the song, so hold the song back by that much.

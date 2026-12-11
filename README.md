@@ -6,6 +6,12 @@ Listeners wear Bluetooth headphones and hear the song and the voice mixed,
 with the song held back so the two arrive in sync. Everything runs locally;
 only fetching a new song from YouTube uses the internet.
 
+![The Stage screen: now playing, live levels, a spectrum of the music above and your voice below, search results and the queue](docs/stage.png)
+
+| Mixer | Effects |
+| --- | --- |
+| ![Mixer: faders for the singer and listener mixes with output meters](docs/mixer.png) | ![Effects: clean-up, space and song controls with presets and live spectra](docs/effects.png) |
+
 ```
 mic ──► voice chain ─┬──────────────────────────► singer mix ──► wired headphones (~3 ms buffers)
                      │
@@ -43,14 +49,14 @@ listeners hear the take as it was sung (0.15 to 0.35 s after the singer).
    others. Start with two pairs: the built-in Bluetooth may stutter with
    three or more.
 
-4. In the app's **Setup** tab (key `4`):
+4. In the app's **Setup** screen (key `4`; Enter opens a device list):
    - **Mic**: a wired or USB mic. Never a Bluetooth headset mic: it drops
      the link to a low-quality call mode and adds a long delay.
    - **Singer headphones**: the wired output.
    - **Listener output**: the Multi-Output Device.
    - **Buffer size**: 128 frames is about 2.7 ms at 48 kHz. Try 64 if the
      Mac keeps up without crackles.
-   - Press `r` to restart audio with these settings.
+   - Audio restarts by itself when you change a device or the buffer.
 
    The mic and the singer output must run at the same sample rate (set both
    in Audio MIDI Setup, 48 kHz is a good choice). The listener output may
@@ -72,21 +78,39 @@ listeners hear the take as it was sung (0.15 to 0.35 s after the singer).
 
 ## Using it
 
+Four screens: **Stage** (now playing, levels, spectrum, search and queue),
+**Mixer** (faders for the singer and listener mixes), **Effects** (voice
+clean-up, echo and reverb with presets, key and vocal reduction, each with
+a live spectrum) and **Setup** (devices, latency, calibration and the signal
+path). Press `?` anywhere for the keys.
+
+The mouse works too: click tabs, rows and preset chips; double-click a song
+to queue or play it; drag or scroll any fader or slider. Messages appear as
+short notices in the bottom-right corner. While the app runs, anything audio
+drivers print goes to `~/Library/Caches/home-karaoke/home-karaoke.log`
+instead of over the screen.
+
+The colours use 24-bit colour in iTerm2, WezTerm, Ghostty, kitty and
+Alacritty, and fall back to the nearest 256 colours in macOS Terminal.
+
 | Key | Where | Does |
 | --- | --- | --- |
-| `1`–`4`, Tab | anywhere | Songs, Mixer, Effects, Setup |
-| `/` | Songs | search YouTube ("karaoke" is added) or paste a link |
-| `o` | Songs | open a local song file (drag it into the terminal) |
-| Enter | Songs | queue the selected song; on the queue, play it now |
-| `l` | Songs | switch between search results and the offline library |
-| ← → | Songs | move between the list and the queue |
-| `x` | Songs | remove from the queue |
-| `n` / `s` | Songs | next song / stop |
+| `1`–`4`, Tab | anywhere | Stage, Mixer, Effects, Setup |
+| `?` | anywhere | help |
+| `/` | Stage | search YouTube ("karaoke" is added) or paste a link |
+| `o` | Stage | open a local song file (drag it into the terminal) |
+| Enter | Stage | queue the selected song; on the queue, play it now |
+| `l` | Stage | switch between search results and the offline library |
+| ← → | Stage | move between the list and the queue |
+| `x` | Stage | remove from the queue |
+| `n` / `s` | Stage | next song / stop |
 | Space | anywhere | play / pause |
 | `[` `]` | anywhere | seek 5 s |
 | `+` `-` | anywhere | key up / down a semitone |
 | `v` | anywhere | vocal reduction on / off |
-| ↑ ↓ ← → | Mixer, Effects | pick a control and change it |
+| ← → / ↑ ↓ | Mixer | pick a fader / move it (Shift for fine steps) |
+| ↑ ↓ / ← → | Effects | pick a control / change it |
+| `0` | Mixer, Effects | back to the default value |
 | `p` | Effects | next voice preset (Dry, Room, Hall, Stage, Karaoke echo) |
 | `q` | anywhere | quit (settings and mix are saved) |
 
@@ -113,7 +137,7 @@ work the same way.
 
 | Part | Choice |
 | --- | --- |
-| Interface | ratatui + crossterm |
+| Interface | ratatui + crossterm; spectrum via realfft |
 | Audio in/out | cpal (CoreAudio), fixed buffer for mic and singer |
 | Decoding | symphonia, ffmpeg as a fallback |
 | Resampling | rubato: offline sinc for songs, adjustable polynomial for drift |

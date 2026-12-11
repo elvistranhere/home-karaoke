@@ -38,11 +38,16 @@ fn check_audio() -> Result<()> {
         engine.buffer_frames,
         engine.buffer_ms()
     );
+    let mut last = 0u64;
     for _ in 0..6 {
         std::thread::sleep(std::time::Duration::from_millis(500));
         let st = &engine.status;
+        let frames = st.singer_frames.load(Ordering::Relaxed);
+        let rate = (frames - last) as f32 * 2.0;
+        last = frames;
         println!(
-            "mic peak {:.3} · singer peak {:.3} · listener peak {:.3} · mic underruns {} · listener underruns {} · listener queue {:.1} ms · drift {:+.0} ppm",
+            "singer output {:>6.0} frames/s · mic peak {:.3} · singer peak {:.3} · listener peak {:.3} · mic underruns {} · listener underruns {} · listener queue {:.1} ms · drift {:+.0} ppm",
+            rate,
             st.mic_peak.get(),
             st.singer_peak.get(),
             st.listener_peak.get(),
@@ -54,7 +59,11 @@ fn check_audio() -> Result<()> {
     }
     if let Ok(errs) = engine.errors.lock() {
         for e in errs.iter() {
-            println!("stream error: {e}");
+            println!(
+                "stream {}: {}",
+                if e.serious { "error" } else { "glitch" },
+                e.text
+            );
         }
     }
     Ok(())

@@ -1,11 +1,17 @@
-//! Interface state and key handling.
+//! Interface state, keyboard and mouse handling.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
 
+use super::songs::{Focus, SongsState};
+use super::spectrum::Analyzer;
+use super::widgets::{self, MeterState};
 use crate::config::Settings;
 use crate::engine::Engine;
 use crate::engine::calibrate::{self, Target};
@@ -13,8 +19,6 @@ use crate::engine::devices::{self, DeviceList};
 use crate::engine::params::{self, Param, Params};
 use crate::engine::song::Song;
 use crate::youtube::{Cached, Hit};
-
-use super::songs::SongsState;
 
 /// Work finished on a background thread.
 pub enum Done {
@@ -41,14 +45,65 @@ pub enum Tab {
 }
 
 pub const TABS: &[(Tab, &str)] = &[
-    (Tab::Songs, "Songs"),
+    (Tab::Songs, "Stage"),
     (Tab::Mixer, "Mixer"),
     (Tab::Effects, "Effects"),
     (Tab::Setup, "Setup"),
 ];
 
-/// Rows on the Setup tab.
+/// Rows on the Setup tab: mic, singer, listener, buffer.
 pub const SETUP_ROWS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+pub struct Toast {
+    pub level: Level,
+    pub text: String,
+    pub born: Instant,
+    /// Toasts with the same key replace each other (e.g. "Key +1", "Key +2").
+    pub key: Option<&'static str>,
+}
+
+impl Toast {
+    pub fn alive(&self) -> bool {
+        let life = if self.level == Level::Error { 8 } else { 4 };
+        self.born.elapsed() < Duration::from_secs(life)
+    }
+}
+
+/// Choosing a device for one of the Setup rows.
+pub struct Picker {
+    pub row: usize,
+    pub title: &'static str,
+    pub options: Vec<Option<String>>,
+    pub none_label: &'static str,
+    pub sel: usize,
+}
+
+/// Something on screen the mouse can hit, recorded while drawing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Zone {
+    Tab(Tab),
+    SongList(usize),
+    Queue(usize),
+    /// A slider or fader; the rect is its track, `vertical` for faders.
+    Slider {
+        param: Param,
+        track: Rect,
+        vertical: bool,
+    },
+    Preset(usize),
+    SetupRow(usize),
+    PickerRow(usize),
+    Calibrate(Target),
+    Help,
+}
 
 pub struct App {
     pub quit: bool,
@@ -56,17 +111,31 @@ pub struct App {
     pub settings: Settings,
     pub params: Arc<Params>,
     pub engine: Option<Engine>,
+    pub engine_error: Option<String>,
     pub devices: DeviceList,
     pub mixer_sel: usize,
     pub effects_sel: usize,
     pub preset: Option<usize>,
     pub setup_sel: usize,
-    pub message: String,
+    pub toasts: Vec<Toast>,
+    pub help: bool,
+    pub picker: Option<Picker>,
+    pub calibrating: Option<(Target, Instant)>,
     /// Text being typed, when the input line is open.
     pub input: Option<(InputKind, String)>,
     pub now_playing: Option<String>,
     pub loading: Option<String>,
     pub songs: SongsState,
+    pub analyzer: Option<Analyzer>,
+    /// Mic, singer mix, listener mix.
+    pub meters: [MeterState; 3],
+    /// Frames drawn so far, for spinners.
+    pub frame: u64,
+    /// Mouse targets from the last frame, topmost last.
+    pub hits: Vec<(Rect, Zone)>,
+    dragging: Option<Zone>,
+    last_glitch_toast: Option<Instant>,
+    last_click: Option<(Zone, Instant)>,
     pub(super) done_tx: Sender<Done>,
     done_rx: Receiver<Done>,
 }
@@ -83,16 +152,27 @@ impl App {
             settings,
             params,
             engine: None,
+            engine_error: None,
             devices: devices::list().unwrap_or_default(),
             mixer_sel: 0,
             effects_sel: 0,
             preset: None,
             setup_sel: 0,
-            message: String::new(),
+            toasts: Vec::new(),
+            help: false,
+            picker: None,
+            calibrating: None,
             input: None,
             now_playing: None,
             loading: None,
             songs: SongsState::new(),
+            analyzer: None,
+            meters: [MeterState::default(); 3],
+            frame: 0,
+            hits: Vec::new(),
+            dragging: None,
+            last_glitch_toast: None,
+            last_click: None,
             done_tx,
             done_rx,
         };
@@ -100,28 +180,77 @@ impl App {
         app
     }
 
+    // ----- notifications -------------------------------------------------
+
+    pub fn notify(&mut self, level: Level, text: impl Into<String>) {
+        self.notify_keyed(level, None, text)
+    }
+
+    pub fn notify_keyed(
+        &mut self,
+        level: Level,
+        key: Option<&'static str>,
+        text: impl Into<String>,
+    ) {
+        let text = text.into();
+        // Replace an identical or same-kind message instead of stacking.
+        self.toasts
+            .retain(|t| t.text != text && (key.is_none() || t.key != key));
+        self.toasts.push(Toast {
+            level,
+            text,
+            born: Instant::now(),
+            key,
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+    pub fn info(&mut self, text: impl Into<String>) {
+        self.notify(Level::Info, text)
+    }
+    pub fn ok(&mut self, text: impl Into<String>) {
+        self.notify(Level::Ok, text)
+    }
+    pub fn warn(&mut self, text: impl Into<String>) {
+        self.notify(Level::Warn, text)
+    }
+    pub fn err(&mut self, text: impl Into<String>) {
+        self.notify(Level::Error, text)
+    }
+
+    // ----- engine --------------------------------------------------------
+
     pub fn restart_engine(&mut self) {
         // The song lives in the engine, so it stops with it.
         self.engine = None;
+        self.analyzer = None;
         self.now_playing = None;
         self.songs.mpv = None;
+        self.calibrating = None;
         match Engine::start(&self.settings, self.params.clone()) {
             Ok(e) => {
-                self.message = format!(
-                    "Audio running at {} Hz, {} frames ({:.1} ms per buffer){}",
+                self.engine_error = None;
+                self.analyzer = Some(Analyzer::new(e.sample_rate));
+                self.ok(format!(
+                    "Audio running · {} Hz · {:.1} ms buffers{}",
                     e.sample_rate,
-                    e.buffer_frames,
                     e.buffer_ms(),
-                    match e.listener_rate {
-                        Some(r) => format!(", listener output at {r} Hz"),
-                        None => ", no listener output".into(),
+                    if e.listener_rate.is_some() {
+                        " · listeners on"
+                    } else {
+                        ""
                     }
-                );
+                ));
                 self.engine = Some(e);
             }
-            Err(e) => self.message = format!("Audio not running: {e:#}"),
+            Err(e) => {
+                let text = format!("{e:#}");
+                self.err(format!("Audio not running: {text}"));
+                self.engine_error = Some(text);
+            }
         }
-        // Use the round trip measured earlier for this mic and headphones.
+        // Use the round trip measured earlier for this setup.
         if let Some(ms) = self
             .settings
             .round_trip_ms
@@ -132,26 +261,38 @@ impl App {
     }
 
     fn start_calibration(&mut self, target: Target) {
-        let Some(engine) = &mut self.engine else {
-            self.message = "Audio is not running".into();
-            return;
-        };
-        if target == Target::Listener && self.settings.listener_device.is_none() {
-            self.message = "Pick a listener output first".into();
-            return;
+        if self.engine.is_none() {
+            return self.err("Audio is not running");
         }
-        engine.calibrate(target);
-        self.message = match target {
-            Target::Singer => "Measuring: hold one wired headphone cup against the mic…".into(),
-            Target::Listener => "Measuring: hold one Bluetooth headphone against the mic…".into(),
+        if target == Target::Listener && self.settings.listener_device.is_none() {
+            return self.warn("Pick a listener output first");
+        }
+        if let Some(engine) = &mut self.engine {
+            engine.calibrate(target);
+        }
+        self.calibrating = Some((target, Instant::now()));
+        self.info(match target {
+            Target::Singer => "Hold a wired headphone cup against the mic…",
+            Target::Listener => "Hold a Bluetooth headphone against the mic…",
+        });
+    }
+
+    /// Expected length of a measurement, for its progress bar.
+    pub fn calibration_secs(target: Target) -> f32 {
+        let window = match target {
+            Target::Singer => 0.4,
+            Target::Listener => 1.2,
         };
+        window * calibrate::CLICKS as f32
     }
 
     fn collect_calibrations(&mut self) {
         let Some(engine) = &mut self.engine else {
             return;
         };
-        for (target, result) in engine.calibrations.drain(..) {
+        let results: Vec<_> = engine.calibrations.drain(..).collect();
+        for (target, result) in results {
+            self.calibrating = None;
             match result {
                 Ok(m) => {
                     match target {
@@ -166,40 +307,88 @@ impl App {
                         }
                     }
                     let _ = self.settings.save();
-                    self.message = format!(
-                        "{} delay {:.1} ms (spread {:.1} ms, {} of {} clicks) saved",
-                        if target == Target::Singer {
-                            "Singer round trip"
-                        } else {
-                            "Listener"
-                        },
+                    let what = if target == Target::Singer {
+                        "Singer round trip"
+                    } else {
+                        "Listener delay"
+                    };
+                    let text = format!(
+                        "{what} {:.1} ms · spread {:.1} ms · {}/{} clicks",
                         m.delay_ms,
                         m.spread_ms,
                         m.clicks_heard,
                         calibrate::CLICKS
                     );
+                    if m.spread_ms > 2.0 {
+                        self.warn(format!("{text} · unsteady, try again"));
+                    } else {
+                        self.ok(text);
+                    }
                 }
-                Err(e) => self.message = format!("Measurement failed: {e}"),
+                Err(e) => self.err(format!("Measurement failed: {e}")),
             }
         }
     }
 
+    /// Runs once per frame.
     pub fn tick(&mut self) {
+        self.frame += 1;
         while let Ok(done) = self.done_rx.try_recv() {
             self.on_done(done);
         }
         if let Some(engine) = &mut self.engine {
             engine.poll();
+            let st = &engine.status;
+            self.meters[0].update(st.mic_peak.get());
+            self.meters[1].update(st.singer_peak.get());
+            self.meters[2].update(st.listener_peak.get());
+            if let Some(a) = &mut self.analyzer {
+                if engine.scope.slots() > 0 {
+                    a.update(&mut engine.scope);
+                } else {
+                    a.decay();
+                }
+            }
+        } else {
+            for m in &mut self.meters {
+                m.update(0.0);
+            }
         }
         self.collect_calibrations();
         self.songs_tick();
-        if let Some(engine) = &self.engine
-            && let Ok(mut errs) = engine.errors.lock()
-            && let Some(e) = errs.pop()
-        {
-            self.message = format!("Audio error: {e}");
-            errs.clear();
+        let audio_errors: Vec<_> = self
+            .engine
+            .as_ref()
+            .and_then(|engine| {
+                engine
+                    .errors
+                    .lock()
+                    .ok()
+                    .map(|mut v| std::mem::take(&mut *v))
+            })
+            .unwrap_or_default();
+        for e in audio_errors {
+            if e.serious {
+                let hint = if e.text.to_lowercase().contains("permission") {
+                    " · allow microphone access for your terminal in System Settings"
+                } else {
+                    " · press r in Setup to restart audio"
+                };
+                self.err(format!("Audio stopped: {}{hint}", e.text));
+            } else if self
+                .last_glitch_toast
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(30))
+            {
+                // Glitches are counted in Setup; mention them now and then.
+                self.last_glitch_toast = Some(Instant::now());
+                self.notify_keyed(
+                    Level::Warn,
+                    Some("glitch"),
+                    "Audio glitch · try a bigger buffer if it keeps happening",
+                );
+            }
         }
+        self.toasts.retain(Toast::alive);
     }
 
     pub fn shutdown(&mut self) {
@@ -207,6 +396,17 @@ impl App {
         self.engine = None;
         self.settings.mix = self.params.snapshot();
         let _ = self.settings.save();
+    }
+
+    /// Mic underruns, listener underruns and stream glitches.
+    pub fn underruns(&self) -> (u32, u32, u32) {
+        self.engine.as_ref().map_or((0, 0, 0), |e| {
+            (
+                e.status.mic_underruns.load(Ordering::Relaxed),
+                e.status.listener_underruns.load(Ordering::Relaxed),
+                e.status.stream_hiccups.load(Ordering::Relaxed),
+            )
+        })
     }
 
     fn on_done(&mut self, done: Done) {
@@ -217,7 +417,9 @@ impl App {
         }
     }
 
-    fn toggle_play(&mut self) {
+    // ----- transport -----------------------------------------------------
+
+    pub(super) fn toggle_play(&mut self) {
         if let Some(engine) = &mut self.engine {
             if engine.status.playing() {
                 engine.pause();
@@ -234,6 +436,8 @@ impl App {
         }
     }
 
+    // ----- keyboard ------------------------------------------------------
+
     fn on_input_key(&mut self, key: KeyEvent) {
         let Some((kind, text)) = &mut self.input else {
             return;
@@ -244,6 +448,7 @@ impl App {
             KeyCode::Backspace => {
                 text.pop();
             }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
             KeyCode::Char(c) => text.push(c),
             KeyCode::Enter => {
                 let text = self.input.take().map(|(_, t)| t).unwrap_or_default();
@@ -257,11 +462,50 @@ impl App {
         }
     }
 
+    fn on_picker_key(&mut self, key: KeyEvent) {
+        let Some(p) = &mut self.picker else { return };
+        let n = p.options.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.picker = None,
+            KeyCode::Up | KeyCode::Char('k') => p.sel = (p.sel + n - 1) % n,
+            KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1) % n,
+            KeyCode::Enter => self.choose_picker(),
+            _ => {}
+        }
+    }
+
+    fn choose_picker(&mut self) {
+        let Some(p) = self.picker.take() else { return };
+        let choice = p.options[p.sel].clone();
+        let slot = match p.row {
+            0 => &mut self.settings.mic_device,
+            1 => &mut self.settings.singer_device,
+            _ => &mut self.settings.listener_device,
+        };
+        if *slot != choice {
+            *slot = choice;
+            let _ = self.settings.save();
+            self.restart_engine();
+        }
+    }
+
     pub fn on_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.quit = true;
+            return;
+        }
         if self.input.is_some() {
             return self.on_input_key(key);
         }
+        if self.picker.is_some() {
+            return self.on_picker_key(key);
+        }
+        if self.help {
+            self.help = false;
+            return;
+        }
         match key.code {
+            KeyCode::Char('?') => self.help = true,
             KeyCode::Char(' ') => self.toggle_play(),
             KeyCode::Char('+') | KeyCode::Char('=') => self.nudge(Param::KeyShift, 1.0),
             KeyCode::Char('-') => self.nudge(Param::KeyShift, -1.0),
@@ -269,7 +513,11 @@ impl App {
                 let on = self.params.get(Param::VocalReduction) > 0.0;
                 self.params
                     .set(Param::VocalReduction, if on { 0.0 } else { 1.0 });
-                self.message = format!("Vocal reduction {}", if on { "off" } else { "on" });
+                self.notify_keyed(
+                    Level::Info,
+                    Some("vocals"),
+                    format!("Vocal reduction {}", if on { "off" } else { "on" }),
+                );
             }
             KeyCode::Char('[') => self.seek_by(-5.0),
             KeyCode::Char(']') => self.seek_by(5.0),
@@ -311,110 +559,304 @@ impl App {
     fn nudge(&mut self, p: Param, steps: f32) {
         let c = params::control(p);
         self.params.set(p, self.params.get(p) + steps * c.step);
-        self.message = format!("{} {:+.0} {}", c.label, self.params.get(p), c.unit);
+        let v = widgets::format_value(c, self.params.get(p));
+        self.notify_keyed(Level::Info, Some(c.label), format!("{} {v}", c.label));
     }
 
-    fn next_preset(&mut self) {
-        let i = self.preset.map_or(0, |i| (i + 1) % params::PRESETS.len());
+    pub(super) fn apply_preset(&mut self, i: usize) {
         let (name, values) = params::PRESETS[i];
         for (p, v) in values.iter() {
             self.params.set(*p, *v);
         }
         self.preset = Some(i);
-        self.message = format!("Voice preset: {name}");
+        self.notify_keyed(Level::Info, Some("preset"), format!("Voice preset: {name}"));
+    }
+
+    fn next_preset(&mut self) {
+        let i = self.preset.map_or(0, |i| (i + 1) % params::PRESETS.len());
+        self.apply_preset(i);
     }
 
     fn on_slider_key(&mut self, key: KeyEvent, list: &[Param], which: Sel) {
         let len = list.len();
-        let sel = self.sel_mut(which);
-        match key.code {
-            KeyCode::Up => *sel = (*sel + len - 1) % len,
-            KeyCode::Down => *sel = (*sel + 1) % len,
-            KeyCode::Left | KeyCode::Right => {
-                let p = list[*sel];
-                let c = params::control(p);
-                let dir = if key.code == KeyCode::Left { -1.0 } else { 1.0 };
-                self.params.set(p, self.params.get(p) + dir * c.step);
-            }
-            _ => {}
+        // Faders stand side by side in the mixer, so there ←→ pick a
+        // fader and ↑↓ move it; in the effects list it is the other way.
+        let (prev, next, lower, raise) = match which {
+            Sel::Mixer => (
+                [KeyCode::Left, KeyCode::Char('h')],
+                [KeyCode::Right, KeyCode::Char('l')],
+                KeyCode::Down,
+                KeyCode::Up,
+            ),
+            Sel::Effects => (
+                [KeyCode::Up, KeyCode::Char('k')],
+                [KeyCode::Down, KeyCode::Char('j')],
+                KeyCode::Left,
+                KeyCode::Right,
+            ),
+        };
+        let fine = key.modifiers.contains(KeyModifiers::SHIFT);
+        let sel = *self.sel_mut(which);
+        if prev.contains(&key.code) {
+            *self.sel_mut(which) = (sel + len - 1) % len;
+        } else if next.contains(&key.code) {
+            *self.sel_mut(which) = (sel + 1) % len;
+        } else if key.code == lower || key.code == raise {
+            let p = list[sel];
+            let c = params::control(p);
+            let dir = if key.code == lower { -1.0 } else { 1.0 };
+            // Shift moves by the smallest step; plain keys a bit faster on
+            // wide ranges.
+            let coarse = (((c.max - c.min) / 40.0) / c.step).round().clamp(1.0, 5.0) * c.step;
+            let step = if fine { c.step } else { coarse };
+            self.params.set(p, self.params.get(p) + dir * step);
+        } else if key.code == KeyCode::Char('0') {
+            // Back to the default value.
+            let p = list[sel];
+            self.params.set(p, Params::default().get(p));
+        }
+    }
+
+    pub(super) fn open_picker(&mut self, row: usize) {
+        self.devices = devices::list().unwrap_or_default();
+        let inputs: Vec<String> = self.devices.inputs.iter().map(|d| d.name.clone()).collect();
+        let outputs: Vec<String> = self
+            .devices
+            .outputs
+            .iter()
+            .map(|d| d.name.clone())
+            .collect();
+        let (title, names, current, none_label) = match row {
+            0 => ("Mic", inputs, &self.settings.mic_device, "System default"),
+            1 => (
+                "Singer headphones",
+                outputs,
+                &self.settings.singer_device,
+                "System default",
+            ),
+            _ => (
+                "Listener output",
+                outputs,
+                &self.settings.listener_device,
+                "Off",
+            ),
+        };
+        let mut options: Vec<Option<String>> = vec![None];
+        options.extend(names.into_iter().map(Some));
+        let sel = options.iter().position(|o| o == current).unwrap_or(0);
+        self.picker = Some(Picker {
+            row,
+            title,
+            options,
+            none_label,
+            sel,
+        });
+    }
+
+    fn change_buffer(&mut self, forward: bool) {
+        let sizes = [32u32, 64, 128, 256, 512];
+        let i = sizes
+            .iter()
+            .position(|s| *s == self.settings.buffer_frames)
+            .unwrap_or(2);
+        let j = if forward {
+            (i + 1).min(4)
+        } else {
+            i.saturating_sub(1)
+        };
+        if i != j {
+            self.settings.buffer_frames = sizes[j];
+            let _ = self.settings.save();
+            self.restart_engine();
         }
     }
 
     fn on_setup_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Up => self.setup_sel = (self.setup_sel + SETUP_ROWS - 1) % SETUP_ROWS,
-            KeyCode::Down => self.setup_sel = (self.setup_sel + 1) % SETUP_ROWS,
-            KeyCode::Left | KeyCode::Right | KeyCode::Enter => {
-                let fwd = key.code != KeyCode::Left;
-                match self.setup_sel {
-                    0 => {
-                        let names: Vec<String> =
-                            self.devices.inputs.iter().map(|d| d.name.clone()).collect();
-                        cycle(&mut self.settings.mic_device, &names, fwd);
-                    }
-                    1 => {
-                        let names: Vec<String> = self
-                            .devices
-                            .outputs
-                            .iter()
-                            .map(|d| d.name.clone())
-                            .collect();
-                        cycle(&mut self.settings.singer_device, &names, fwd);
-                    }
-                    2 => {
-                        let names: Vec<String> = self
-                            .devices
-                            .outputs
-                            .iter()
-                            .map(|d| d.name.clone())
-                            .collect();
-                        cycle(&mut self.settings.listener_device, &names, fwd);
-                    }
-                    3 => {
-                        let sizes = [32u32, 64, 128, 256, 512];
-                        let i = sizes
-                            .iter()
-                            .position(|s| *s == self.settings.buffer_frames)
-                            .unwrap_or(2);
-                        let i = if fwd {
-                            (i + 1).min(4)
-                        } else {
-                            i.saturating_sub(1)
-                        };
-                        self.settings.buffer_frames = sizes[i];
-                    }
-                    _ => {}
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.setup_sel = (self.setup_sel + SETUP_ROWS - 1) % SETUP_ROWS
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.setup_sel = (self.setup_sel + 1) % SETUP_ROWS
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Left => {
+                if self.setup_sel == 3 {
+                    self.change_buffer(key.code != KeyCode::Left);
+                } else if key.code != KeyCode::Left {
+                    self.open_picker(self.setup_sel);
                 }
-                self.message = "Press r to restart audio with these settings".into();
             }
             KeyCode::Char('c') => self.start_calibration(Target::Singer),
             KeyCode::Char('b') => self.start_calibration(Target::Listener),
             KeyCode::Char('r') => {
-                let _ = self.settings.save();
                 self.devices = devices::list().unwrap_or_default();
                 self.restart_engine();
             }
             _ => {}
         }
     }
+
+    // ----- mouse ---------------------------------------------------------
+
+    fn hit_at(&self, col: u16, row: u16) -> Option<Zone> {
+        let pos = Position::new(col, row);
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(pos))
+            .map(|(_, h)| *h)
+    }
+
+    pub fn on_mouse(&mut self, m: MouseEvent) {
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(hit) = self.hit_at(m.column, m.row) else {
+                    self.help = false;
+                    self.picker = None;
+                    return;
+                };
+                let double = self
+                    .last_click
+                    .is_some_and(|(h, t)| h == hit && t.elapsed() < Duration::from_millis(400));
+                self.last_click = Some((hit, Instant::now()));
+                self.click(hit, m.column, m.row, double);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(hit @ Zone::Slider { .. }) = self.dragging {
+                    self.set_slider_from_mouse(hit, m.column, m.row);
+                }
+            }
+            MouseEventKind::Up(_) => self.dragging = None,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let down = m.kind == MouseEventKind::ScrollDown;
+                match self.hit_at(m.column, m.row) {
+                    Some(Zone::Slider { param, .. }) => {
+                        // Scrolling over a control changes it.
+                        let c = params::control(param);
+                        let dir = if down { -1.0 } else { 1.0 };
+                        self.params
+                            .set(param, self.params.get(param) + dir * c.step);
+                    }
+                    Some(Zone::Queue(_)) => {
+                        scroll(&mut self.songs.queue_sel, self.songs.queue.len(), down)
+                    }
+                    Some(Zone::SongList(_)) => {
+                        let len = self.songs.list_len();
+                        scroll(&mut self.songs.list_sel, len, down)
+                    }
+                    Some(Zone::PickerRow(_)) => {
+                        if let Some(p) = &mut self.picker {
+                            scroll(&mut p.sel, p.options.len(), down)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, hit: Zone, col: u16, row: u16, double: bool) {
+        // A click outside an open popup closes it.
+        if self.picker.is_some() && !matches!(hit, Zone::PickerRow(_)) {
+            self.picker = None;
+            return;
+        }
+        if self.help && hit != Zone::Help {
+            self.help = false;
+            return;
+        }
+        match hit {
+            Zone::Tab(t) => self.tab = t,
+            Zone::Help => self.help = !self.help,
+            Zone::SongList(i) => {
+                self.songs.focus = Focus::List;
+                self.songs.list_sel = i;
+                if double {
+                    self.activate_song_list();
+                }
+            }
+            Zone::Queue(i) => {
+                self.songs.focus = Focus::Queue;
+                self.songs.queue_sel = i;
+                if double {
+                    self.activate_queue();
+                }
+            }
+            Zone::Slider { param, .. } => {
+                let (list, which) = if params::MIXER.contains(&param) {
+                    (params::MIXER, Sel::Mixer)
+                } else {
+                    (params::EFFECTS, Sel::Effects)
+                };
+                if let Some(i) = list.iter().position(|p| *p == param) {
+                    *self.sel_mut(which) = i;
+                }
+                self.dragging = None;
+                self.set_slider_from_mouse(hit, col, row);
+                self.dragging = Some(hit);
+            }
+            Zone::Preset(i) => self.apply_preset(i),
+            Zone::SetupRow(i) => {
+                self.setup_sel = i;
+                if i == 3 {
+                    self.change_buffer(true);
+                } else {
+                    self.open_picker(i);
+                }
+            }
+            Zone::PickerRow(i) => {
+                if let Some(p) = &mut self.picker {
+                    p.sel = i;
+                }
+                self.choose_picker();
+            }
+            Zone::Calibrate(t) => self.start_calibration(t),
+        }
+    }
+
+    fn set_slider_from_mouse(&mut self, hit: Zone, col: u16, row: u16) {
+        let Zone::Slider {
+            param,
+            track,
+            vertical,
+        } = hit
+        else {
+            return;
+        };
+        let c = params::control(param);
+        if widgets::is_toggle(c) {
+            // A click flips a switch; dragging over it does nothing.
+            if self.dragging.is_none() {
+                let on = self.params.get(param) >= 0.5;
+                self.params.set(param, if on { 0.0 } else { 1.0 });
+            }
+            return;
+        }
+        let frac = if vertical {
+            let span = track.height.saturating_sub(1).max(1) as f32;
+            1.0 - (row.saturating_sub(track.y) as f32 / span)
+        } else {
+            let span = track.width.saturating_sub(1).max(1) as f32;
+            col.saturating_sub(track.x) as f32 / span
+        };
+        self.params.set(param, widgets::value_at(c, frac));
+    }
 }
 
-#[derive(Clone, Copy)]
+fn scroll(sel: &mut usize, len: usize, down: bool) {
+    if len == 0 {
+        return;
+    }
+    *sel = if down {
+        (*sel + 1).min(len - 1)
+    } else {
+        sel.saturating_sub(1)
+    };
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Sel {
     Mixer,
     Effects,
-}
-
-/// Steps a device choice through None (default / off) and the device names.
-fn cycle(slot: &mut Option<String>, names: &[String], forward: bool) {
-    let mut options: Vec<Option<String>> = vec![None];
-    options.extend(names.iter().cloned().map(Some));
-    let i = options.iter().position(|o| o == slot).unwrap_or(0);
-    let n = options.len();
-    let j = if forward {
-        (i + 1) % n
-    } else {
-        (i + n - 1) % n
-    };
-    *slot = options[j].clone();
 }

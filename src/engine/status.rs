@@ -22,6 +22,10 @@ pub struct Status {
     pub listener_fill_ms: AtomicF32,
     /// Current drift correction of the listener resampler, in ppm.
     pub listener_drift_ppm: AtomicF32,
+    /// Glitches the audio streams reported and recovered from.
+    pub stream_hiccups: AtomicU32,
+    /// Frames the singer callback has produced; shows the audio is moving.
+    pub singer_frames: AtomicU64,
     /// Extra delay the song effects add (key change), in frames.
     pub song_latency: AtomicU32,
 }

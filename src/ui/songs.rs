@@ -130,8 +130,8 @@ impl App {
             }
             KeyCode::Left => s.focus = Focus::List,
             KeyCode::Right => s.focus = Focus::Queue,
-            KeyCode::Up | KeyCode::Down => {
-                let down = key.code == KeyCode::Down;
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('k') => {
+                let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
                 let list_len = s.list_len();
                 let (sel, len) = match s.focus {
                     Focus::List => (&mut s.list_sel, list_len),
@@ -146,18 +146,8 @@ impl App {
                 }
             }
             KeyCode::Enter => match s.focus {
-                Focus::List => {
-                    if let Some(item) = s.selected_item() {
-                        self.enqueue(item);
-                    }
-                }
-                Focus::Queue => {
-                    if s.queue_sel < s.queue.len() {
-                        let item = s.queue.remove(s.queue_sel);
-                        s.queue_sel = s.queue_sel.min(s.queue.len().saturating_sub(1));
-                        self.play_item(item);
-                    }
-                }
+                Focus::List => self.activate_song_list(),
+                Focus::Queue => self.activate_queue(),
             },
             KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
                 if s.focus == Focus::Queue && s.queue_sel < s.queue.len() {
@@ -171,12 +161,29 @@ impl App {
         }
     }
 
+    /// Queues the selected search result or library song.
+    pub(super) fn activate_song_list(&mut self) {
+        if let Some(item) = self.songs.selected_item() {
+            self.enqueue(item);
+        }
+    }
+
+    /// Plays the selected queue entry now.
+    pub(super) fn activate_queue(&mut self) {
+        let s = &mut self.songs;
+        if s.queue_sel < s.queue.len() {
+            let item = s.queue.remove(s.queue_sel);
+            s.queue_sel = s.queue_sel.min(s.queue.len().saturating_sub(1));
+            self.play_item(item);
+        }
+    }
+
     pub(super) fn submit_search(&mut self, query: String) {
         if query.is_empty() {
             return;
         }
         self.songs.searching = true;
-        self.message = format!("Searching YouTube for “{query}”…");
+        self.info(format!("Searching YouTube for “{query}”…"));
         let tx = self.done_tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Done::Search(youtube::search(&query)));
@@ -193,7 +200,7 @@ impl App {
             .replace("\\ ", " ");
         let path = PathBuf::from(&cleaned);
         if !path.exists() {
-            self.message = format!("No such file: {cleaned}");
+            self.err(format!("No such file: {cleaned}"));
             return;
         }
         let title = path
@@ -212,7 +219,7 @@ impl App {
         if let Source::YouTube(hit) = &item.source {
             self.start_download(hit.clone());
         }
-        self.message = format!("Queued {}", item.title);
+        self.ok(format!("Queued {}", item.title));
         self.songs.queue.push(item);
         if self.now_playing.is_none() && self.loading.is_none() {
             self.play_next();
@@ -233,7 +240,7 @@ impl App {
 
     pub(super) fn play_next(&mut self) {
         if self.songs.queue.is_empty() {
-            self.message = "The queue is empty".into();
+            self.warn("The queue is empty");
             return;
         }
         let item = self.songs.queue.remove(0);
@@ -245,7 +252,7 @@ impl App {
             Source::Local(path) => self.load_song(path, item.title, None),
             Source::Cached(c) => self.load_song(c.audio, item.title, c.video),
             Source::YouTube(hit) => {
-                self.message = format!("Downloading {}… it starts when ready", item.title);
+                self.info(format!("Downloading {}… it starts when ready", item.title));
                 self.loading = Some(item.title.clone());
                 self.songs.play_when_ready = Some(hit.id.clone());
                 self.start_download(hit);
@@ -256,13 +263,13 @@ impl App {
     /// Decodes a song on a background thread; `video` opens with it.
     fn load_song(&mut self, path: PathBuf, title: String, video: Option<PathBuf>) {
         let Some(engine) = &self.engine else {
-            self.message = "Audio is not running; see Setup".into();
+            self.loading = None;
+            self.err("Audio is not running; see Setup");
             return;
         };
         let rate = engine.sample_rate;
         let tx = self.done_tx.clone();
         self.loading = Some(title.clone());
-        self.message = format!("Loading {title}…");
         std::thread::spawn(move || {
             let _ = tx.send(Done::SongLoaded(song::load(&path, &title, rate), video));
         });
@@ -272,13 +279,15 @@ impl App {
         self.songs.searching = false;
         match result {
             Ok(hits) => {
-                self.message = format!("{} results · Enter adds to the queue", hits.len());
+                if hits.is_empty() {
+                    self.warn("No results");
+                }
                 self.songs.results = hits;
                 self.songs.mode = ListMode::Results;
                 self.songs.focus = Focus::List;
                 self.songs.list_sel = 0;
             }
-            Err(e) => self.message = format!("Search failed: {e:#}"),
+            Err(e) => self.err(format!("Search failed: {e:#}")),
         }
     }
 
@@ -298,7 +307,7 @@ impl App {
                     let title = cached.hit.title.clone();
                     self.load_song(cached.audio, title, cached.video);
                 } else {
-                    self.message = format!("Downloaded {}", cached.hit.title);
+                    self.ok(format!("Downloaded {}", cached.hit.title));
                 }
             }
             Err(e) => {
@@ -309,7 +318,7 @@ impl App {
                     self.songs.play_when_ready = None;
                     self.loading = None;
                 }
-                self.message = format!("Download failed: {e:#}");
+                self.err(format!("Download failed: {e:#}"));
             }
         }
     }
@@ -323,28 +332,25 @@ impl App {
         let song = match result {
             Ok(s) => s,
             Err(e) => {
-                self.message = format!("Could not load the song: {e:#}");
+                self.err(format!("Could not load the song: {e:#}"));
                 return;
             }
         };
         let Some(engine) = &mut self.engine else {
-            self.message = "Audio is not running; see Setup".into();
+            self.err("Audio is not running; see Setup");
             return;
         };
         let title = song.title.clone();
         engine.load(Arc::new(song));
+        engine.play();
         self.songs.mpv = None;
         if let Some(video) = video {
             match Mpv::open(&video, &title) {
                 Ok(m) => self.songs.mpv = Some(m),
-                Err(e) => self.message = format!("No video: {e:#}"),
+                Err(e) => self.warn(format!("No video: {e:#}")),
             }
         }
-        engine.play();
-        self.now_playing = Some(title.clone());
-        if self.songs.mpv.is_some() || !self.message.starts_with("No video") {
-            self.message = format!("Playing {title}");
-        }
+        self.now_playing = Some(title);
     }
 
     pub(super) fn stop(&mut self) {
@@ -374,7 +380,7 @@ impl App {
             if !self.songs.queue.is_empty() {
                 self.play_next();
             } else {
-                self.message = "End of the queue".into();
+                self.info("End of the queue");
             }
             return;
         }

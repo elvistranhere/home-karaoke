@@ -21,6 +21,15 @@ use self::song::Song;
 use self::status::Status;
 use crate::config::Settings;
 
+/// A problem reported by an audio stream.
+#[derive(Debug, Clone)]
+pub struct StreamError {
+    /// True when the stream stopped (device gone, permission refused);
+    /// false for a glitch it recovered from (an xrun, a route change).
+    pub serious: bool,
+    pub text: String,
+}
+
 /// Running audio streams. Dropping it stops the audio.
 pub struct Engine {
     _streams: Vec<Stream>,
@@ -33,7 +42,9 @@ pub struct Engine {
     pub buffer_frames: u32,
     /// Sample rate of the listener output, if one is open.
     pub listener_rate: Option<u32>,
-    pub errors: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Interleaved (song, voice) frames for the visualizer.
+    pub scope: rtrb::Consumer<f32>,
+    pub errors: Arc<std::sync::Mutex<Vec<StreamError>>>,
 }
 
 impl Engine {
@@ -69,9 +80,22 @@ impl Engine {
         let (mut mic_tx, mic_rx) = rtrb::RingBuffer::<f32>::new(rate as usize);
 
         let err_sink = errors.clone();
+        let hiccups = status.clone();
         let on_error = move |e: cpal::Error| {
+            use cpal::ErrorKind::*;
+            let serious = !matches!(
+                e.kind(),
+                Xrun | DeviceChanged | RealtimeDenied | BackendError | Other
+            );
+            if !serious {
+                // A glitch the stream recovered from: count it, keep going.
+                hiccups.stream_hiccups.fetch_add(1, Ordering::Relaxed);
+            }
             if let Ok(mut v) = err_sink.lock() {
-                v.push(e.to_string());
+                v.push(StreamError {
+                    serious,
+                    text: e.to_string(),
+                });
             }
         };
 
@@ -141,6 +165,8 @@ impl Engine {
             listener_tx,
             rate,
         );
+        let (scope_tx, scope_rx) = rtrb::RingBuffer::<f32>::new(16_384);
+        core.set_scope(scope_tx);
         let out_cfg = StreamConfig {
             channels: out_channels as u16,
             sample_rate: rate,
@@ -165,6 +191,7 @@ impl Engine {
 
         Ok(Self {
             listener_rate,
+            scope: scope_rx,
             _streams: streams,
             commands: cmd_tx,
             replies: reply_rx,
