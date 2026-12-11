@@ -54,7 +54,7 @@ impl Analyzer {
         let n = tap.slots() / 2 * 2;
         if let Ok(chunk) = tap.read_chunk(n) {
             let (a, b) = chunk.as_slices();
-            for pair in a.chunks_exact(2).chain(b.chunks_exact(2)) {
+            for pair in a.as_chunks::<2>().0.iter().chain(b.as_chunks::<2>().0) {
                 self.song[self.write] = pair[0];
                 self.voice[self.write] = pair[1];
                 self.write = (self.write + 1) % FFT;

@@ -101,7 +101,7 @@ impl SongPlayer {
         let start = self.pos.min(total);
         let n = l.len().min(total - start);
         let src = &song.samples[start * 2..(start + n) * 2];
-        for (i, f) in src.chunks_exact(2).enumerate() {
+        for (i, f) in src.as_chunks::<2>().0.iter().enumerate() {
             l[i] = f[0];
             r[i] = f[1];
         }

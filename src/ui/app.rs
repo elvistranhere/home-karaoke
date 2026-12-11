@@ -290,7 +290,7 @@ impl App {
         let Some(engine) = &mut self.engine else {
             return;
         };
-        let results: Vec<_> = engine.calibrations.drain(..).collect();
+        let results = std::mem::take(&mut engine.calibrations);
         for (target, result) in results {
             self.calibrating = None;
             match result {
