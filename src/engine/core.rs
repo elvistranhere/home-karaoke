@@ -191,6 +191,8 @@ pub struct SingerCore {
     scope: Option<Producer<f32>>,
     /// The take being recorded, if any.
     recorder: Option<Producer<f32>>,
+    /// One output for everyone: recordings use the singer mix levels.
+    shared_output: bool,
     /// Listener mix of the current block, kept for the recorder.
     mix_l: Vec<f32>,
     mix_r: Vec<f32>,
@@ -223,10 +225,12 @@ impl SingerCore {
             listener,
             scope: None,
             recorder: None,
+            shared_output: false,
             mix_l: vec![0.0; MAX_BLOCK],
             mix_r: vec![0.0; MAX_BLOCK],
-            // Up to 200 ms of round trip, the slider's limit.
-            song_delay: DelayLine::new(rate as usize / 5),
+            // Up to a second of round trip, the slider's limit: enough for
+            // a Bluetooth output in shared mode.
+            song_delay: DelayLine::new(rate as usize),
             rate,
             params,
             status,
@@ -246,6 +250,12 @@ impl SingerCore {
             song_r: vec![0.0; MAX_BLOCK],
             click: vec![0.0; MAX_BLOCK],
         }
+    }
+
+    /// True when everyone listens on one output (the default). Then the
+    /// recording takes the singer mix levels; otherwise the listener mix.
+    pub fn set_shared_output(&mut self, shared: bool) {
+        self.shared_output = shared;
     }
 
     /// Sends interleaved (song, voice) frames to the visualizer.
@@ -427,9 +437,17 @@ impl SingerCore {
         // heard the song, so hold the song back by that much.
         let delay = ((p.round_trip.get() * self.rate as f32 / 1000.0) as usize)
             .min(self.song_delay.max_delay());
-        let master_l = db_to_gain(p.master_listener.get());
-        let mic_l = db_to_gain(p.mic_listener.get()) * master_l;
-        let music_l = db_to_gain(p.music_listener.get()) * master_l;
+        // With one shared output the room hears the singer mix, so a take
+        // uses those levels; the song is still held back so it lines up.
+        let (mic_l, music_l) = if self.shared_output {
+            (mic_gain, music_gain)
+        } else {
+            let master_l = db_to_gain(p.master_listener.get());
+            (
+                db_to_gain(p.mic_listener.get()) * master_l,
+                db_to_gain(p.music_listener.get()) * master_l,
+            )
+        };
         let (mix_l, mix_r) = (&mut self.mix_l[..n], &mut self.mix_r[..n]);
         for i in 0..n {
             let (sl, sr) = self.song_delay.tick(song_l[i], song_r[i], delay);
@@ -570,7 +588,7 @@ mod tests {
             ))))
             .unwrap();
         let mut job = None;
-        for _ in 0..1000 {
+        for _ in 0..3000 {
             loopback(&mut core, &mut mic_tx, &mut path, 1, block);
             if let Ok(Reply::Calibrated(j)) = reply_rx.pop() {
                 job = Some(j);

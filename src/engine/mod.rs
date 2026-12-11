@@ -128,7 +128,12 @@ impl Engine {
         let mut listener_stream = None;
         let mut listener_tx = None;
         let mut listener_rate = None;
-        if let Some(name) = settings.listener_device.as_deref() {
+        let listener_name = if settings.separate_singer {
+            settings.listener_device.as_deref()
+        } else {
+            None
+        };
+        if let Some(name) = listener_name {
             let dev = devices::find_output(Some(name))?;
             let cfg = dev
                 .default_output_config()
@@ -165,6 +170,7 @@ impl Engine {
             listener_tx,
             rate,
         );
+        core.set_shared_output(!settings.separate_singer);
         let (scope_tx, scope_rx) = rtrb::RingBuffer::<f32>::new(16_384);
         core.set_scope(scope_tx);
         let out_cfg = StreamConfig {

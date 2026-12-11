@@ -109,7 +109,7 @@ params! {
     VocalReduction:   vocal_reduction   = 0.0,   "Vocal reduction",     0.0, 1.0, 0.1, "";
     // Alignment: how far the listener mix holds the song back. Set by
     // calibration; can be nudged by hand.
-    RoundTrip:        round_trip        = 12.0,  "Singer round trip",   0.0, 200.0, 0.5, "ms";
+    RoundTrip:        round_trip        = 12.0,  "Round trip",          0.0, 1000.0, 1.0, "ms";
 }
 
 pub const MIXER: &[Param] = &[
@@ -120,6 +120,15 @@ pub const MIXER: &[Param] = &[
     Param::MicListener,
     Param::MusicListener,
     Param::MasterListener,
+    Param::RoundTrip,
+];
+
+/// The mixer with one output for everyone: one strip, and the round trip
+/// that lines up recordings.
+pub const SHARED_MIXER: &[Param] = &[
+    Param::MicSinger,
+    Param::MusicSinger,
+    Param::MasterSinger,
     Param::RoundTrip,
 ];
 

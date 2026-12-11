@@ -1,30 +1,28 @@
 # home-karaoke
 
-A small karaoke app for the Mac terminal. One singer sits at the desk on
-wired headphones and hears their voice with a round trip of about 10 ms.
-Listeners wear Bluetooth headphones and hear the song and the voice mixed,
-with the song held back so the two arrive in sync. Everything runs locally;
-only fetching a new song from YouTube uses the internet.
+A small karaoke app for the Mac terminal. Plug in a mic, pick a song from
+YouTube, and everyone hears the music and the singer together, with echo,
+reverb, key change and vocal reduction. Record takes to send around.
+Everything runs locally; only fetching a new song uses the internet.
 
 ![The Stage screen: now playing, live levels, a spectrum of the music above and your voice below, search results and the queue](docs/stage.png)
 
 | Mixer | Effects |
 | --- | --- |
-| ![Mixer: faders for the singer and listener mixes with output meters](docs/mixer.png) | ![Effects: clean-up, space and song controls with presets and live spectra](docs/effects.png) |
+| ![Mixer: mic, music and master faders with the output meter](docs/mixer.png) | ![Effects: clean-up, space and song controls with presets and live spectra](docs/effects.png) |
 
 ```
-mic ──► voice chain ─┬──────────────────────────► singer mix ──► wired headphones (~3 ms buffers)
-                     │
-song ─► key, vocals ─┼──► song ──────────────────► singer mix
-                     │
-                     └──► voice ─┐
-song ─► delay by round trip ─────┴─► listener mix ─► ring ─► drift resampler ─► Multi-Output Device (Bluetooth)
+mic  ──► voice effects ─┬──► one mix ──► your output: speakers, headphones,
+song ──► key · vocals ──┘                or a Multi-Output Device of Bluetooth headphones
 ```
 
-The singer sings to the song they hear, so their voice reaches the app one
-round trip late. The listener mix delays the song by that measured round
-trip before adding the voice. Bluetooth then delays both equally, so
-listeners hear the take as it was sung (0.15 to 0.35 s after the singer).
+By default there is **one mix on one output for everyone, the singer
+included**. With speakers or wired headphones that is all you need. On
+Bluetooth, everyone (the singer too) hears the voice about a quarter of a
+second behind the music, because Bluetooth delays everything it plays; the
+recordings are still in sync (see [Recording](#recording)). If the singer
+wants to hear themselves with no delay, see
+[Separate singer headphones](#separate-singer-headphones-optional).
 
 ## Install
 
@@ -62,45 +60,55 @@ cd home-karaoke
 
 ## Set up the room
 
-1. Plug in **wired headphones** for the singer and a **wired or USB mic**.
+1. Plug in a **wired or USB mic**. Not a Bluetooth headset mic: it switches
+   the link to a low-quality call mode and adds a long delay.
 
-2. Make the listener output. Open **Audio MIDI Setup**, click **+** →
-   **Create Multi-Output Device**, tick each listener's Bluetooth headphones,
-   choose one as the clock source, and tick **Drift Correction** for the
-   others. Start with two pairs: the built-in Bluetooth may stutter with
-   three or more.
+2. Pick where everyone listens: the Mac's speakers, wired headphones, or
+   several Bluetooth headphones at once. For several pairs, open **Audio MIDI
+   Setup**, click **+** → **Create Multi-Output Device**, tick each pair, and
+   tick **Drift Correction** for all but the first. Start with two pairs: the
+   built-in Bluetooth may stutter with three or more.
 
-3. In the app's **Setup** screen (key `4`; Enter opens a device list):
-   - **Mic**: a wired or USB mic. Never a Bluetooth headset mic: it drops
-     the link to a low-quality call mode and adds a long delay.
-   - **Singer headphones**: the wired output.
-   - **Listener output**: the Multi-Output Device.
-   - **Buffer size**: 128 frames is about 2.7 ms at 48 kHz. Try 64 if the
-     Mac keeps up without crackles.
-   - Audio restarts by itself when you change a device or the buffer.
+3. In the app press `4` for **Setup** (Enter opens a device list):
+   - **Mic**: your mic.
+   - **Output**: the speakers, headphones or Multi-Output Device.
+   - **Buffer size**: 128 frames is about 2.7 ms at 48 kHz. Try 64 if it
+     plays without crackles. Audio restarts by itself after a change.
 
-   The mic and the singer output must run at the same sample rate (set both
-   in Audio MIDI Setup, 48 kHz is a good choice). The listener output may
-   differ; the app converts.
+   The mic and the output must run at the same sample rate (set both in
+   Audio MIDI Setup; 48 kHz is a good choice).
 
-4. Calibrate, still in Setup:
-   - `c`: hold one cup of the wired headphones against the mic. Five clicks
-     measure the singer round trip, which sets how far the listener mix
-     holds the song back. It is saved for this mic, headphones and buffer
-     size; measure again after changing any of them.
-   - `b`: hold one Bluetooth headphone against the mic to measure that
-     path's delay. It is saved per device for reference (and for matching
-     several pairs in a later version).
+4. Press `c` with a headphone held to the mic (or the mic near the
+   speaker). Five clicks measure the **round trip**, which recordings use to
+   put your voice back on the beat. Measure again after changing the output.
 
-   If you use an audio interface with hardware direct monitoring, turn
-   **Dry voice to singer** off in the Mixer: the singer then hears their
-   dry voice from the interface with no delay, and the app adds only the
-   echo and reverb.
+### Separate singer headphones (optional)
+
+For a singer who wants to hear themselves with no delay while listeners are
+on Bluetooth: in Setup, set **Singer hears** to **own wired headphones**.
+The singer then gets their own mix on wired headphones (a round trip of
+about 10 ms), and the listeners a second mix on the Multi-Output Device with
+the song held back by the singer's round trip, so the voice lands on the
+beat for them too.
+
+```
+mic ──► voice chain ─┬──────────────────────────► singer mix ──► wired headphones (~3 ms buffers)
+                     │
+song ─► key, vocals ─┼──► song ──────────────────► singer mix
+                     │
+                     └──► voice ─┐
+song ─► delay by round trip ─────┴─► listener mix ─► ring ─► drift resampler ─► Multi-Output Device (Bluetooth)
+```
+
+In this mode Setup has a **Listener output** row, `c` measures the singer's
+round trip with a wired cup held to the mic, and `b` measures a Bluetooth
+pair. The Mixer shows a strip for each mix, and **Dry voice to singer** can
+be turned off for interfaces with hardware direct monitoring.
 
 ## Using it
 
 Four screens: **Stage** (now playing, levels, spectrum, search and queue),
-**Mixer** (faders for the singer and listener mixes), **Effects** (voice
+**Mixer** (mic, music and master faders), **Effects** (voice
 clean-up, echo and reverb with presets, key and vocal reduction, each with
 a live spectrum) and **Setup** (devices, latency, calibration and the signal
 path). Press `?` anywhere for the keys.
@@ -155,7 +163,7 @@ mid-take saves it too.
 Each take is two files in `~/Music/home-karaoke` (`F` opens the folder):
 
 - **the take**: the song and your voice with the effects, already lined
-  up, the way listeners heard it;
+  up using the measured round trip;
 - **(voice)**: just your voice with the effects, for remixing.
 
 They are AAC in `.m4a`, small enough to send in a chat, and open in Music,
@@ -163,8 +171,8 @@ QuickTime, GarageBand or any phone. If ffmpeg is missing they stay `.wav`.
 
 ## What is in v1
 
-- **Mixer**: mic, music and master volume for each mix, so the singer can
-  hear more voice than the listeners.
+- **Mixer**: mic, music and master volume (for each mix, with separate
+  singer headphones).
 - **Voice**: noise gate, low cut, 3-band EQ, compressor, echo, reverb.
   The chain runs once and feeds both mixes.
 - **Song**: key change of ±6 semitones without changing tempo

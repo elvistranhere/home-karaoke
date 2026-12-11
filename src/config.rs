@@ -16,10 +16,15 @@ pub struct Settings {
     pub mic_device: Option<String>,
     /// Which channel of the input device carries the mic (0-based).
     pub mic_channel: usize,
-    /// Wired headphones for the singer (None = system default output).
+    /// The output everyone listens on (None = system default output). With
+    /// `separate_singer`, it is the singer's wired headphones instead.
     pub singer_device: Option<String>,
-    /// Output for listeners, normally the macOS Multi-Output Device.
-    /// None = no listener output.
+    /// Off (the default): one mix on one output for everyone, the singer
+    /// included. On: the singer gets their own low-latency output and the
+    /// listeners a second, delayed-in-sync mix on `listener_device`.
+    pub separate_singer: bool,
+    /// Output for listeners when `separate_singer` is on, normally the
+    /// macOS Multi-Output Device. None = no listener output.
     pub listener_device: Option<String>,
     /// Buffer size in frames for the mic and singer streams.
     pub buffer_frames: u32,
@@ -37,6 +42,7 @@ impl Default for Settings {
             mic_device: None,
             mic_channel: 0,
             singer_device: None,
+            separate_singer: false,
             listener_device: None,
             buffer_frames: 128,
             round_trip_ms: BTreeMap::new(),

@@ -238,20 +238,19 @@ next_steps() {
   cat <<EOF
 
   ${BOLD}Before the first song${RESET}
-  1. Plug in ${BOLD}wired headphones${RESET} for the singer and a ${BOLD}wired or USB mic${RESET}
-     (not a Bluetooth headset mic: it adds a long delay).
-  2. For listeners on Bluetooth headphones, make a ${BOLD}Multi-Output Device${RESET}:
-     Audio MIDI Setup → ＋ → Create Multi-Output Device → tick each pair,
-     and tick Drift Correction for all but the first.
+  1. Plug in a ${BOLD}wired or USB mic${RESET} (not a Bluetooth headset mic: it adds a long delay).
+  2. Pick where everyone listens: speakers, headphones, or for several
+     Bluetooth headphones a ${BOLD}Multi-Output Device${RESET}:
+     Audio MIDI Setup → ＋ → Create Multi-Output Device → tick each pair.
   3. Start the app:   ${GREEN}${BOLD}karaoke${RESET}
      Your terminal asks for microphone access the first time; allow it.
-  4. In the app press ${BOLD}4${RESET} (Setup): pick the mic, the singer headphones and
-     the Multi-Output Device, then press ${BOLD}c${RESET} with a headphone cup held
-     to the mic to measure the delay. Press ${BOLD}?${RESET} any time for keys.
+  4. Press ${BOLD}4${RESET} (Setup): pick the mic and the output, then press ${BOLD}c${RESET} with a
+     headphone held to the mic so recordings stay in sync.
+     ${BOLD}R${RESET} records, ${BOLD}?${RESET} shows all keys.
 
   Update later by running the same install command again.
 EOF
-  if [ -r /dev/tty ] && [ "$ASSUME_YES" = 0 ] && confirm "Open Audio MIDI Setup now?"; then
+  if [ -r /dev/tty ] && [ "$ASSUME_YES" = 0 ] && confirm "Open Audio MIDI Setup now (for several Bluetooth headphones)?"; then
     open -a "Audio MIDI Setup" || true
   fi
 }

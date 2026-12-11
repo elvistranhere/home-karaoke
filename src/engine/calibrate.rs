@@ -46,9 +46,10 @@ pub struct Job {
 
 impl Job {
     pub fn new(target: Target, rate: u32) -> Self {
-        // Bluetooth can take 300+ ms, plus the listener queue.
+        // The singer path may be Bluetooth too (one output for everyone),
+        // and Bluetooth can take 300+ ms; the listener path adds its queue.
         let window_secs = match target {
-            Target::Singer => 0.4,
+            Target::Singer => 1.0,
             Target::Listener => 1.2,
         };
         let window = (window_secs * rate as f32) as usize;

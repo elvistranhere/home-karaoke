@@ -10,7 +10,7 @@ use ratatui::widgets::{
     ScrollbarOrientation, ScrollbarState, Table, Wrap,
 };
 
-use super::app::{App, InputKind, Level, SETUP_ROWS, TABS, Tab, Zone};
+use super::app::{App, InputKind, Level, SetupRow, TABS, Tab, Zone};
 use super::songs::{Focus, ListMode};
 use super::theme;
 use super::widgets::{self, MeterState};
@@ -217,12 +217,19 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 ("0", "reset"),
                 ("?", "help"),
             ],
-            Tab::Setup => &[
+            Tab::Setup if app.settings.separate_singer => &[
                 ("↑↓", "row"),
                 ("⏎", "change"),
                 ("c", "measure singer"),
                 ("b", "measure listeners"),
                 ("r", "restart"),
+            ],
+            Tab::Setup => &[
+                ("↑↓", "row"),
+                ("⏎", "change"),
+                ("c", "measure round trip"),
+                ("r", "restart"),
+                ("?", "help"),
             ],
         }
     };
@@ -447,12 +454,15 @@ fn draw_meters(f: &mut Frame, area: Rect, app: &App) {
     let block = panel(" Levels ", false);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let cols = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(inner);
-    let specs: [(&str, MeterState, Color); 3] = [
-        ("MIC", app.meters[0], theme::voice()),
-        ("YOU", app.meters[1], theme::accent()),
-        ("ROOM", app.meters[2], theme::song()),
-    ];
+    let mut specs: Vec<(&str, MeterState, Color)> = vec![("MIC", app.meters[0], theme::voice())];
+    if app.settings.separate_singer {
+        specs.push(("YOU", app.meters[1], theme::accent()));
+        specs.push(("ROOM", app.meters[2], theme::song()));
+    } else {
+        specs.push(("OUT", app.meters[1], theme::song()));
+    }
+    let cols = Layout::horizontal(vec![Constraint::Ratio(1, specs.len() as u32); specs.len()])
+        .split(inner);
     for (i, (label, m, tint)) in specs.into_iter().enumerate() {
         widgets::meter(f.buffer_mut(), cols[i], label, m, tint);
     }
@@ -729,6 +739,29 @@ fn draw_queue(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
 // ----- Mixer -------------------------------------------------------------
 
 fn draw_mixer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
+    if !app.settings.separate_singer {
+        // One mix for everyone: a single strip, centred.
+        let [strip_area] = Layout::horizontal([Constraint::Max(80)])
+            .flex(Flex::Center)
+            .areas(area);
+        let output = app
+            .settings
+            .singer_device
+            .clone()
+            .unwrap_or_else(|| "system output".into());
+        strip(
+            f,
+            strip_area,
+            app,
+            hits,
+            &format!("Everyone · {output}"),
+            [Param::MicSinger, Param::MusicSinger, Param::MasterSinger],
+            Param::RoundTrip,
+            app.meters[1],
+            "Round trip lines up voice and song in recordings. Measure it in Setup (c). On Bluetooth, the room hears the voice this much behind the music.",
+        );
+        return;
+    }
     let [singer, listeners] =
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area);
     strip(
@@ -765,13 +798,14 @@ fn strip(
     area: Rect,
     app: &App,
     hits: &mut Hits,
-    title: &'static str,
+    title: &str,
     faders: [Param; 3],
     extra: Param,
     meter: MeterState,
-    note: &'static str,
+    note: &str,
 ) {
-    let sel_param = params::MIXER[app.mixer_sel.min(params::MIXER.len() - 1)];
+    let list = app.mixer_params();
+    let sel_param = list[app.mixer_sel.min(list.len() - 1)];
     let focused = faders.contains(&sel_param) || extra == sel_param;
     let block = panel(format!(" {title} "), focused).padding(Padding::horizontal(1));
     let inner = block.inner(area);
@@ -1037,7 +1071,7 @@ fn slider_card(
 
 fn draw_setup(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let [top, calib, path] = Layout::vertical([
-        Constraint::Length(SETUP_ROWS as u16 * 2 + 3),
+        Constraint::Length(app.setup_rows().len() as u16 * 2 + 3),
         Constraint::Length(10),
         Constraint::Min(0),
     ])
@@ -1082,35 +1116,52 @@ fn draw_devices(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let s = &app.settings;
-    let rows: [(&str, String, String); SETUP_ROWS] = [
-        (
-            "Mic",
-            s.mic_device.clone().unwrap_or("System default".into()),
-            device_detail(app, &s.mic_device, true),
-        ),
-        (
-            "Singer headphones",
-            s.singer_device.clone().unwrap_or("System default".into()),
-            device_detail(app, &s.singer_device, false),
-        ),
-        (
-            "Listener output",
-            s.listener_device.clone().unwrap_or("Off".into()),
-            if s.listener_device.is_some() {
-                device_detail(app, &s.listener_device, false)
-            } else {
-                "pick the Multi-Output Device".into()
-            },
-        ),
-        (
-            "Buffer size",
-            format!("{} frames", s.buffer_frames),
-            app.engine
-                .as_ref()
-                .map(|e| format!("{:.1} ms each way", e.buffer_ms()))
-                .unwrap_or_default(),
-        ),
-    ];
+    let setup_rows = app.setup_rows();
+    let rows: Vec<(&str, String, String)> = setup_rows
+        .iter()
+        .map(|row| match row {
+            SetupRow::Mic => (
+                "Mic",
+                s.mic_device.clone().unwrap_or("System default".into()),
+                device_detail(app, &s.mic_device, true),
+            ),
+            SetupRow::Output => (
+                if s.separate_singer {
+                    "Singer headphones"
+                } else {
+                    "Output"
+                },
+                s.singer_device.clone().unwrap_or("System default".into()),
+                device_detail(app, &s.singer_device, false),
+            ),
+            SetupRow::Listener => (
+                "Listener output",
+                s.listener_device.clone().unwrap_or("Off".into()),
+                if s.listener_device.is_some() {
+                    device_detail(app, &s.listener_device, false)
+                } else {
+                    "pick the Multi-Output Device".into()
+                },
+            ),
+            SetupRow::Buffer => (
+                "Buffer size",
+                format!("{} frames", s.buffer_frames),
+                app.engine
+                    .as_ref()
+                    .map(|e| format!("{:.1} ms each way", e.buffer_ms()))
+                    .unwrap_or_default(),
+            ),
+            SetupRow::Mode => (
+                "Singer hears",
+                if s.separate_singer {
+                    "own wired headphones".into()
+                } else {
+                    "the same output".into()
+                },
+                "⏎ to switch".into(),
+            ),
+        })
+        .collect();
     for (i, (label, value, detail)) in rows.iter().enumerate() {
         let y = inner.y + 1 + i as u16 * 2;
         if y >= inner.bottom() {
@@ -1119,7 +1170,11 @@ fn draw_devices(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         let selected = i == app.setup_sel;
         let rect = Rect::new(inner.x, y, inner.width, 1);
         let marker = if selected { "▸ " } else { "  " };
-        let affordance = if i == 3 { " ◂ ▸" } else { " ▾" };
+        let affordance = match setup_rows[i] {
+            SetupRow::Buffer => " ◂ ▸",
+            SetupRow::Mode => " ⇄",
+            _ => " ▾",
+        };
         let label_style = if selected {
             Style::new().fg(theme::accent()).bold()
         } else {
@@ -1170,6 +1225,11 @@ fn draw_health(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let rt = s.round_trip_ms.get(&s.round_trip_key()).copied();
+    let rt_label = if s.separate_singer {
+        "Singer round trip"
+    } else {
+        "Round trip"
+    };
     lines.push(match rt {
         Some(ms) => {
             let (color, note) = if ms <= 12.0 {
@@ -1180,18 +1240,18 @@ fn draw_health(f: &mut Frame, area: Rect, app: &App) {
                 (theme::red(), "try a smaller buffer")
             };
             row(
-                "Singer round trip",
+                rt_label,
                 Span::styled(format!("{ms:.1} ms"), Style::new().fg(color).bold()),
                 note,
             )
         }
         None => row(
-            "Singer round trip",
+            rt_label,
             Span::styled("not measured", Style::new().fg(theme::yellow())),
             "press c",
         ),
     });
-    if let Some(dev) = &s.listener_device {
+    if let (true, Some(dev)) = (s.separate_singer, &s.listener_device) {
         lines.push(match s.listener_delay_ms.get(dev) {
             Some(ms) => row(
                 "Listener delay",
@@ -1244,10 +1304,16 @@ fn draw_calibrate(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     .areas(inner);
 
     let mut x = buttons.x;
-    for (target, key, label) in [
-        (Target::Singer, "c", "Measure singer round trip"),
-        (Target::Listener, "b", "Measure listener delay"),
-    ] {
+    let shared = !app.settings.separate_singer;
+    let targets: &[(Target, &str, &str)] = if shared {
+        &[(Target::Singer, "c", "Measure the round trip")]
+    } else {
+        &[
+            (Target::Singer, "c", "Measure singer round trip"),
+            (Target::Listener, "b", "Measure listener delay"),
+        ]
+    };
+    for &(target, key, label) in targets {
         let text = format!(" {key}  {label} ");
         let w = text.chars().count() as u16;
         let active = app.calibrating.is_some_and(|(t, _)| t == target);
@@ -1277,27 +1343,52 @@ fn draw_calibrate(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         );
     }
 
-    let tips = Text::from(vec![
+    let shared_tips = Text::from(vec![
         Line::from(vec![
-            Span::styled("Singer: ", Style::new().fg(theme::voice()).bold()),
+            Span::styled("How: ", Style::new().fg(theme::voice()).bold()),
             Span::styled(
-                "hold one cup of the wired headphones against the mic, then press c.",
+                "hold a headphone against the mic (or put the mic by the speaker), then press c. Five clicks, two seconds.",
                 theme::dim(),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Listeners: ", Style::new().fg(theme::song()).bold()),
+            Span::styled("Why: ", Style::new().fg(theme::song()).bold()),
             Span::styled(
-                "hold one Bluetooth headphone against the mic, then press b.",
+                "recordings use it to put your voice back on the beat. Measure again after changing the output.",
                 theme::dim(),
             ),
         ]),
         Line::raw(""),
         Line::styled(
-            "Use a wired or USB mic, never a Bluetooth headset mic. Make the Multi-Output Device in Audio MIDI Setup (tick Drift Correction).",
+            "Use a wired or USB mic, never a Bluetooth headset mic. For several Bluetooth headphones, pick a Multi-Output Device as the output.",
             theme::dim(),
         ),
     ]);
+    let tips = if shared {
+        shared_tips
+    } else {
+        Text::from(vec![
+            Line::from(vec![
+                Span::styled("Singer: ", Style::new().fg(theme::voice()).bold()),
+                Span::styled(
+                    "hold one cup of the wired headphones against the mic, then press c.",
+                    theme::dim(),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Listeners: ", Style::new().fg(theme::song()).bold()),
+                Span::styled(
+                    "hold one Bluetooth headphone against the mic, then press b.",
+                    theme::dim(),
+                ),
+            ]),
+            Line::raw(""),
+            Line::styled(
+                "Use a wired or USB mic, never a Bluetooth headset mic. Make the Multi-Output Device in Audio MIDI Setup (tick Drift Correction).",
+                theme::dim(),
+            ),
+        ])
+    };
     let y = progress.bottom() + 1;
     let tips_rect = Rect::new(
         inner.x,
@@ -1313,6 +1404,41 @@ fn draw_signal_path(f: &mut Frame, area: Rect, app: &App) {
     let block = panel(" Signal path ", false).padding(Padding::horizontal(2));
     let inner = block.inner(area);
     f.render_widget(block, area);
+    if !app.settings.separate_singer {
+        let rt = app.params.get(Param::RoundTrip);
+        let out = app
+            .settings
+            .singer_device
+            .clone()
+            .unwrap_or_else(|| "system output".into());
+        let v = |t: &str| Span::styled(t.to_string(), Style::new().fg(theme::voice()).bold());
+        let m = |t: &str| Span::styled(t.to_string(), Style::new().fg(theme::song()).bold());
+        let a = |t: &str| Span::styled(t.to_string(), Style::new().fg(theme::accent()).bold());
+        let d = |t: &str| Span::styled(t.to_string(), Style::new().fg(theme::muted()));
+        let w = |t: String| Span::styled(t, Style::new().fg(theme::text()));
+        let lines = vec![
+            Line::from(vec![
+                v("mic"),
+                d("  ─▶ "),
+                v("voice effects"),
+                d(" ─┬─▶ "),
+                a("one mix"),
+                d(" ─▶ "),
+                w(out),
+                d("   (everyone, the singer too)"),
+            ]),
+            Line::from(vec![m("song"), d(" ─▶ "), m("key · vocals"), d(" ──┘")]),
+            Line::raw(""),
+            Line::from(vec![
+                a("recording"),
+                d(": song held back "),
+                w(format!("{rt:.0} ms")),
+                d(" so the voice in the take lands on the beat"),
+            ]),
+        ];
+        f.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
     let rt = app.params.get(Param::RoundTrip);
     let bt = app
         .settings

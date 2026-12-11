@@ -54,8 +54,18 @@ pub const TABS: &[(Tab, &str)] = &[
     (Tab::Setup, "Setup"),
 ];
 
-/// Rows on the Setup tab: mic, singer, listener, buffer.
-pub const SETUP_ROWS: usize = 4;
+/// A row on the Setup screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupRow {
+    Mic,
+    /// The output everyone hears, or the singer's headphones in split mode.
+    Output,
+    /// Only with separate singer headphones.
+    Listener,
+    Buffer,
+    /// One output for everyone, or separate singer headphones.
+    Mode,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -82,7 +92,7 @@ impl Toast {
 
 /// Choosing a device for one of the Setup rows.
 pub struct Picker {
-    pub row: usize,
+    pub row: SetupRow,
     pub title: &'static str,
     pub options: Vec<Option<String>>,
     pub none_label: &'static str,
@@ -271,7 +281,9 @@ impl App {
         if self.engine.is_none() {
             return self.err("Audio is not running");
         }
-        if target == Target::Listener && self.settings.listener_device.is_none() {
+        if target == Target::Listener
+            && (!self.settings.separate_singer || self.settings.listener_device.is_none())
+        {
             return self.warn("Pick a listener output first");
         }
         if let Some(engine) = &mut self.engine {
@@ -279,7 +291,12 @@ impl App {
         }
         self.calibrating = Some((target, Instant::now()));
         self.info(match target {
-            Target::Singer => "Hold a wired headphone cup against the mic…",
+            Target::Singer if self.settings.separate_singer => {
+                "Hold a wired headphone cup against the mic…"
+            }
+            Target::Singer => {
+                "Hold a headphone (or the mic near the speaker) — listening for clicks…"
+            }
             Target::Listener => "Hold a Bluetooth headphone against the mic…",
         });
     }
@@ -287,7 +304,7 @@ impl App {
     /// Expected length of a measurement, for its progress bar.
     pub fn calibration_secs(target: Target) -> f32 {
         let window = match target {
-            Target::Singer => 0.4,
+            Target::Singer => 1.0,
             Target::Listener => 1.2,
         };
         window * calibrate::CLICKS as f32
@@ -326,7 +343,8 @@ impl App {
                         m.clicks_heard,
                         calibrate::CLICKS
                     );
-                    if m.spread_ms > 2.0 {
+                    // Bluetooth wobbles more than a wire; allow 5% of the delay.
+                    if m.spread_ms > (m.delay_ms * 0.05).max(2.0) {
                         self.warn(format!("{text} · unsteady, try again"));
                     } else {
                         self.ok(text);
@@ -574,9 +592,9 @@ impl App {
         let Some(p) = self.picker.take() else { return };
         let choice = p.options[p.sel].clone();
         let slot = match p.row {
-            0 => &mut self.settings.mic_device,
-            1 => &mut self.settings.singer_device,
-            _ => &mut self.settings.listener_device,
+            SetupRow::Mic => &mut self.settings.mic_device,
+            SetupRow::Listener => &mut self.settings.listener_device,
+            _ => &mut self.settings.singer_device,
         };
         if *slot != choice {
             *slot = choice;
@@ -629,7 +647,10 @@ impl App {
             }
             _ => match self.tab {
                 Tab::Songs => self.on_songs_key(key),
-                Tab::Mixer => self.on_slider_key(key, params::MIXER, Sel::Mixer),
+                Tab::Mixer => {
+                    let list = self.mixer_params();
+                    self.on_slider_key(key, list, Sel::Mixer)
+                }
                 Tab::Effects => {
                     if let KeyCode::Char('p') = key.code {
                         self.next_preset();
@@ -677,6 +698,9 @@ impl App {
 
     fn on_slider_key(&mut self, key: KeyEvent, list: &[Param], which: Sel) {
         let len = list.len();
+        if *self.sel_mut(which) >= len {
+            *self.sel_mut(which) = 0;
+        }
         // Faders stand side by side in the mixer, so there ←→ pick a
         // fader and ↑↓ move it; in the effects list it is the other way.
         let (prev, next, lower, raise) = match which {
@@ -715,7 +739,7 @@ impl App {
         }
     }
 
-    pub(super) fn open_picker(&mut self, row: usize) {
+    pub(super) fn open_picker(&mut self, row: SetupRow) {
         self.devices = devices::list().unwrap_or_default();
         let inputs: Vec<String> = self.devices.inputs.iter().map(|d| d.name.clone()).collect();
         let outputs: Vec<String> = self
@@ -725,18 +749,24 @@ impl App {
             .map(|d| d.name.clone())
             .collect();
         let (title, names, current, none_label) = match row {
-            0 => ("Mic", inputs, &self.settings.mic_device, "System default"),
-            1 => (
+            SetupRow::Mic => ("Mic", inputs, &self.settings.mic_device, "System default"),
+            SetupRow::Listener => (
+                "Listener output",
+                outputs,
+                &self.settings.listener_device,
+                "Off",
+            ),
+            _ if self.settings.separate_singer => (
                 "Singer headphones",
                 outputs,
                 &self.settings.singer_device,
                 "System default",
             ),
             _ => (
-                "Listener output",
+                "Output",
                 outputs,
-                &self.settings.listener_device,
-                "Off",
+                &self.settings.singer_device,
+                "System default",
             ),
         };
         let mut options: Vec<Option<String>> = vec![None];
@@ -769,23 +799,77 @@ impl App {
         }
     }
 
+    /// The Setup rows for the current mode.
+    pub fn setup_rows(&self) -> Vec<SetupRow> {
+        if self.settings.separate_singer {
+            vec![
+                SetupRow::Mic,
+                SetupRow::Output,
+                SetupRow::Listener,
+                SetupRow::Buffer,
+                SetupRow::Mode,
+            ]
+        } else {
+            vec![
+                SetupRow::Mic,
+                SetupRow::Output,
+                SetupRow::Buffer,
+                SetupRow::Mode,
+            ]
+        }
+    }
+
+    /// Mixer controls for the current mode.
+    pub fn mixer_params(&self) -> &'static [Param] {
+        if self.settings.separate_singer {
+            params::MIXER
+        } else {
+            params::SHARED_MIXER
+        }
+    }
+
+    fn activate_setup_row(&mut self, row: SetupRow, forward: bool) {
+        match row {
+            SetupRow::Buffer => self.change_buffer(forward),
+            SetupRow::Mode => {
+                self.settings.separate_singer = !self.settings.separate_singer;
+                let _ = self.settings.save();
+                self.mixer_sel = 0;
+                self.setup_sel = self
+                    .setup_rows()
+                    .iter()
+                    .position(|r| *r == SetupRow::Mode)
+                    .unwrap_or(0);
+                self.restart_engine();
+                if self.settings.separate_singer {
+                    self.info(
+                        "Separate singer headphones: pick them and the listener output above",
+                    );
+                }
+            }
+            r => self.open_picker(r),
+        }
+    }
+
     fn on_setup_key(&mut self, key: KeyEvent) {
+        let rows = self.setup_rows();
+        let n = rows.len();
+        self.setup_sel = self.setup_sel.min(n - 1);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.setup_sel = (self.setup_sel + SETUP_ROWS - 1) % SETUP_ROWS
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.setup_sel = (self.setup_sel + 1) % SETUP_ROWS
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.setup_sel = (self.setup_sel + n - 1) % n,
+            KeyCode::Down | KeyCode::Char('j') => self.setup_sel = (self.setup_sel + 1) % n,
             KeyCode::Enter | KeyCode::Right | KeyCode::Left => {
-                if self.setup_sel == 3 {
-                    self.change_buffer(key.code != KeyCode::Left);
-                } else if key.code != KeyCode::Left {
-                    self.open_picker(self.setup_sel);
+                let row = rows[self.setup_sel];
+                let forward = key.code != KeyCode::Left;
+                // Left only steps the buffer size back; it opens nothing.
+                if forward || row == SetupRow::Buffer {
+                    self.activate_setup_row(row, forward);
                 }
             }
             KeyCode::Char('c') => self.start_calibration(Target::Singer),
-            KeyCode::Char('b') => self.start_calibration(Target::Listener),
+            KeyCode::Char('b') if self.settings.separate_singer => {
+                self.start_calibration(Target::Listener)
+            }
             KeyCode::Char('r') => {
                 self.devices = devices::list().unwrap_or_default();
                 self.restart_engine();
@@ -882,8 +966,9 @@ impl App {
                 }
             }
             Zone::Slider { param, .. } => {
-                let (list, which) = if params::MIXER.contains(&param) {
-                    (params::MIXER, Sel::Mixer)
+                let mixer = self.mixer_params();
+                let (list, which) = if mixer.contains(&param) {
+                    (mixer, Sel::Mixer)
                 } else {
                     (params::EFFECTS, Sel::Effects)
                 };
@@ -897,10 +982,8 @@ impl App {
             Zone::Preset(i) => self.apply_preset(i),
             Zone::SetupRow(i) => {
                 self.setup_sel = i;
-                if i == 3 {
-                    self.change_buffer(true);
-                } else {
-                    self.open_picker(i);
+                if let Some(row) = self.setup_rows().get(i).copied() {
+                    self.activate_setup_row(row, true);
                 }
             }
             Zone::PickerRow(i) => {
