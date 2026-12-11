@@ -3,6 +3,7 @@
 pub mod core;
 pub mod devices;
 pub mod params;
+pub mod song;
 pub mod status;
 
 use std::sync::Arc;
@@ -13,13 +14,16 @@ use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, Stream, StreamConfig};
 
 use crate::config::Settings;
-use self::core::{MicFeed, SingerCore};
+use self::core::{Command, MicFeed, Reply, SingerCore};
+use self::song::Song;
 use self::params::Params;
 use self::status::Status;
 
 /// Running audio streams. Dropping it stops the audio.
 pub struct Engine {
     _streams: Vec<Stream>,
+    commands: rtrb::Producer<Command>,
+    replies: rtrb::Consumer<Reply>,
     pub status: Arc<Status>,
     pub sample_rate: u32,
     pub buffer_frames: u32,
@@ -90,10 +94,14 @@ impl Engine {
             )
             .context("opening the mic (is microphone access allowed for the terminal?)")?;
 
+        let (cmd_tx, cmd_rx) = rtrb::RingBuffer::<Command>::new(64);
+        let (reply_tx, reply_rx) = rtrb::RingBuffer::<Reply>::new(64);
         let mut core = SingerCore::new(
             params.clone(),
             status.clone(),
             MicFeed::new(mic_rx, buffer as usize),
+            cmd_rx,
+            reply_tx,
         );
         let out_cfg = StreamConfig {
             channels: out_channels as u16,
@@ -114,11 +122,44 @@ impl Engine {
 
         Ok(Self {
             _streams: vec![mic_stream, singer_stream],
+            commands: cmd_tx,
+            replies: reply_rx,
             status,
             sample_rate: rate,
             buffer_frames: buffer,
             errors,
         })
+    }
+
+    fn send(&mut self, cmd: Command) {
+        // The queue only fills if the audio thread has stalled.
+        let _ = self.commands.push(cmd);
+    }
+
+    pub fn load(&mut self, song: Arc<Song>) {
+        self.send(Command::Load(song));
+    }
+    pub fn unload(&mut self) {
+        self.send(Command::Unload);
+    }
+    pub fn play(&mut self) {
+        self.send(Command::Play);
+    }
+    pub fn pause(&mut self) {
+        self.send(Command::Pause);
+    }
+    pub fn seek_seconds(&mut self, secs: f64) {
+        let frame = (secs.max(0.0) * self.sample_rate as f64) as usize;
+        self.send(Command::Seek(frame));
+    }
+
+    /// Handles messages from the audio thread. Call it regularly.
+    pub fn poll(&mut self) {
+        while let Ok(reply) = self.replies.pop() {
+            match reply {
+                Reply::Retire(song) => drop(song),
+            }
+        }
     }
 
     /// One-way latency of one buffer, in ms.

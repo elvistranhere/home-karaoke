@@ -37,6 +37,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     );
 
     match app.tab {
+        Tab::Songs => draw_songs(f, body, app),
         Tab::Mixer => draw_sliders(f, body, app, params::MIXER, app.mixer_sel, " Mixer "),
         Tab::Setup => draw_setup(f, body, app),
     }
@@ -81,6 +82,54 @@ pub fn draw_sliders(f: &mut Frame, area: Rect, app: &App, list: &[Param], sel: u
         List::new(items).block(Block::bordered().title(title)),
         area,
         &mut state,
+    );
+}
+
+fn fmt_time(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn draw_songs(f: &mut Frame, area: Rect, app: &App) {
+    let [now, input, help] =
+        Layout::vertical([Constraint::Length(4), Constraint::Length(3), Constraint::Min(1)]).areas(area);
+
+    let (pos, dur, playing) = app
+        .engine
+        .as_ref()
+        .map(|e| (e.status.seconds(), e.status.duration(), e.status.playing()))
+        .unwrap_or((0.0, 0.0, false));
+    let title = match (&app.loading, &app.now_playing) {
+        (Some(t), _) => format!("Loading {t}…"),
+        (None, Some(t)) => format!("{} {t}", if playing { "▶" } else { "⏸" }),
+        (None, None) => "Nothing loaded".into(),
+    };
+    let ratio = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+    let block = Block::bordered().title(" Now playing ");
+    let inner = block.inner(now);
+    f.render_widget(block, now);
+    let [t, g] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+    f.render_widget(Line::raw(title).bold(), t);
+    f.render_widget(
+        Gauge::default()
+            .ratio(ratio)
+            .label(format!("{} / {}", fmt_time(pos), fmt_time(dur)))
+            .gauge_style(Style::new().fg(ACCENT).bg(Color::Black)),
+        g,
+    );
+
+    let (text, style) = match &app.input {
+        Some(t) => (format!("{t}█"), Style::new().fg(ACCENT)),
+        None => ("press o to open a song file".to_string(), Style::new().dark_gray()),
+    };
+    f.render_widget(
+        Paragraph::new(Line::styled(text, style)).block(Block::bordered().title(" Song file ")),
+        input,
+    );
+    f.render_widget(
+        Paragraph::new("o open a file (drag it into the terminal) · space play/pause · [ ] seek 5 s · s stop")
+            .dark_gray(),
+        help,
     );
 }
 

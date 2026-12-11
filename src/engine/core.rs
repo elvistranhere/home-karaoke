@@ -4,10 +4,64 @@
 
 use std::sync::Arc;
 
+use std::sync::atomic::Ordering::Relaxed;
+
 use rtrb::{Consumer, Producer};
 
 use super::params::{Params, db_to_gain};
+use super::song::Song;
 use super::status::{Status, publish_peak};
+
+/// Messages from the interface to the audio thread.
+pub enum Command {
+    Load(Arc<Song>),
+    Unload,
+    Play,
+    Pause,
+    /// Jump to a frame position.
+    Seek(usize),
+}
+
+/// Messages from the audio thread back to the interface.
+pub enum Reply {
+    /// A song the audio thread no longer needs. It is sent back so the
+    /// (possibly large) memory is freed outside the audio callback.
+    Retire(Arc<Song>),
+}
+
+/// Plays the loaded song from memory.
+pub struct SongPlayer {
+    song: Option<Arc<Song>>,
+    pos: usize,
+    playing: bool,
+}
+
+impl SongPlayer {
+    pub fn new() -> Self {
+        Self { song: None, pos: 0, playing: false }
+    }
+
+    /// Writes the next `l.len()` frames. Silence when paused or past the end.
+    pub fn render(&mut self, l: &mut [f32], r: &mut [f32]) {
+        l.fill(0.0);
+        r.fill(0.0);
+        let Some(song) = &self.song else { return };
+        if !self.playing {
+            return;
+        }
+        let total = song.frames();
+        let n = l.len().min(total.saturating_sub(self.pos));
+        let src = &song.samples[self.pos * 2..(self.pos + n) * 2];
+        for (i, f) in src.chunks_exact(2).enumerate() {
+            l[i] = f[0];
+            r[i] = f[1];
+        }
+        self.pos += n;
+        if self.pos >= total {
+            self.playing = false;
+        }
+    }
+}
 
 /// Largest block processed in one pass; callbacks bigger than this are split.
 pub const MAX_BLOCK: usize = 1024;
@@ -67,16 +121,67 @@ pub struct SingerCore {
     params: Arc<Params>,
     status: Arc<Status>,
     mic: MicFeed,
+    commands: Consumer<Command>,
+    replies: Producer<Reply>,
+    player: SongPlayer,
     mic_buf: Vec<f32>,
+    song_l: Vec<f32>,
+    song_r: Vec<f32>,
 }
 
 impl SingerCore {
-    pub fn new(params: Arc<Params>, status: Arc<Status>, mic: MicFeed) -> Self {
-        Self { params, status, mic, mic_buf: vec![0.0; MAX_BLOCK] }
+    pub fn new(
+        params: Arc<Params>,
+        status: Arc<Status>,
+        mic: MicFeed,
+        commands: Consumer<Command>,
+        replies: Producer<Reply>,
+    ) -> Self {
+        Self {
+            params,
+            status,
+            mic,
+            commands,
+            replies,
+            player: SongPlayer::new(),
+            mic_buf: vec![0.0; MAX_BLOCK],
+            song_l: vec![0.0; MAX_BLOCK],
+            song_r: vec![0.0; MAX_BLOCK],
+        }
+    }
+
+    fn handle_commands(&mut self) {
+        while let Ok(cmd) = self.commands.pop() {
+            match cmd {
+                Command::Load(song) => {
+                    self.status.song_frames.store(song.frames() as u64, Relaxed);
+                    if let Some(old) = self.player.song.replace(song) {
+                        let _ = self.replies.push(Reply::Retire(old));
+                    }
+                    self.player.pos = 0;
+                    self.player.playing = false;
+                }
+                Command::Unload => {
+                    if let Some(old) = self.player.song.take() {
+                        let _ = self.replies.push(Reply::Retire(old));
+                    }
+                    self.status.song_frames.store(0, Relaxed);
+                    self.player.playing = false;
+                    self.player.pos = 0;
+                }
+                Command::Play => self.player.playing = self.player.song.is_some(),
+                Command::Pause => self.player.playing = false,
+                Command::Seek(frame) => {
+                    let total = self.player.song.as_ref().map_or(0, |s| s.frames());
+                    self.player.pos = frame.min(total);
+                }
+            }
+        }
     }
 
     /// Fills an interleaved output buffer with `channels` channels.
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
+        self.handle_commands();
         let channels = channels.max(1);
         for chunk in out.chunks_mut(MAX_BLOCK * channels) {
             self.process_block(chunk, channels);
@@ -88,19 +193,42 @@ impl SingerCore {
         let p = &self.params;
         let mic = &mut self.mic_buf[..n];
         if !self.mic.read(mic) {
-            self.status.mic_underruns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.status.mic_underruns.fetch_add(1, Relaxed);
         }
         let mic_peak = mic.iter().fold(0f32, |m, s| m.max(s.abs()));
         publish_peak(&self.status.mic_peak, mic_peak);
 
-        let mic_gain = db_to_gain(p.mic_singer.get()) * db_to_gain(p.master_singer.get());
+        let (song_l, song_r) = (&mut self.song_l[..n], &mut self.song_r[..n]);
+        self.player.render(song_l, song_r);
+        self.status.position.store(self.player.pos as u64, Relaxed);
+        self.status.playing.store(self.player.playing, Relaxed);
+
+        let master = db_to_gain(p.master_singer.get());
+        let mic_gain = db_to_gain(p.mic_singer.get()) * master;
+        let music_gain = db_to_gain(p.music_singer.get()) * master;
         let mut peak = 0f32;
         for (i, frame) in out.chunks_mut(channels).enumerate() {
             let v = mic[i] * mic_gain;
-            peak = peak.max(v.abs());
-            frame.fill(v);
+            let l = v + song_l[i] * music_gain;
+            let r = v + song_r[i] * music_gain;
+            peak = peak.max(l.abs()).max(r.abs());
+            write_frame(frame, l, r);
         }
         publish_peak(&self.status.singer_peak, peak);
+    }
+}
+
+/// Writes a stereo frame to an output with any channel count.
+#[inline]
+fn write_frame(frame: &mut [f32], l: f32, r: f32) {
+    match frame.len() {
+        0 => {}
+        1 => frame[0] = 0.5 * (l + r),
+        _ => {
+            frame[0] = l;
+            frame[1] = r;
+            frame[2..].fill(0.0);
+        }
     }
 }
 

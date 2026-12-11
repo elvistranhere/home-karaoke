@@ -1,6 +1,8 @@
 //! Interface state and key handling.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crossterm::event::{KeyCode, KeyEvent};
 
@@ -8,14 +10,21 @@ use crate::config::Settings;
 use crate::engine::Engine;
 use crate::engine::devices::{self, DeviceList};
 use crate::engine::params::{self, Param, Params};
+use crate::engine::song::{self, Song};
+
+/// Work finished on a background thread.
+pub enum Done {
+    SongLoaded(anyhow::Result<Song>),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    Songs,
     Mixer,
     Setup,
 }
 
-pub const TABS: &[(Tab, &str)] = &[(Tab::Mixer, "Mixer"), (Tab::Setup, "Setup")];
+pub const TABS: &[(Tab, &str)] = &[(Tab::Songs, "Songs"), (Tab::Mixer, "Mixer"), (Tab::Setup, "Setup")];
 
 /// Rows on the Setup tab.
 pub const SETUP_ROWS: usize = 4;
@@ -30,6 +39,12 @@ pub struct App {
     pub mixer_sel: usize,
     pub setup_sel: usize,
     pub message: String,
+    /// Text being typed, when the input line is open.
+    pub input: Option<String>,
+    pub now_playing: Option<String>,
+    pub loading: Option<String>,
+    done_tx: Sender<Done>,
+    done_rx: Receiver<Done>,
 }
 
 impl App {
@@ -37,9 +52,10 @@ impl App {
         let settings = Settings::load();
         let params = Arc::new(Params::default());
         params.apply(&settings.mix);
+        let (done_tx, done_rx) = channel();
         let mut app = Self {
             quit: false,
-            tab: Tab::Mixer,
+            tab: Tab::Songs,
             settings,
             params,
             engine: None,
@@ -47,6 +63,11 @@ impl App {
             mixer_sel: 0,
             setup_sel: 0,
             message: String::new(),
+            input: None,
+            now_playing: None,
+            loading: None,
+            done_tx,
+            done_rx,
         };
         app.restart_engine();
         app
@@ -69,6 +90,12 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        while let Ok(done) = self.done_rx.try_recv() {
+            self.on_done(done);
+        }
+        if let Some(engine) = &mut self.engine {
+            engine.poll();
+        }
         if let Some(engine) = &self.engine {
             if let Ok(mut errs) = engine.errors.lock() {
                 if let Some(e) = errs.pop() {
@@ -85,8 +112,101 @@ impl App {
         let _ = self.settings.save();
     }
 
-    pub fn on_key(&mut self, key: KeyEvent) {
+    fn on_done(&mut self, done: Done) {
+        match done {
+            Done::SongLoaded(Ok(song)) => {
+                self.loading = None;
+                let title = song.title.clone();
+                if let Some(engine) = &mut self.engine {
+                    engine.load(Arc::new(song));
+                    engine.play();
+                    self.now_playing = Some(title.clone());
+                    self.message = format!("Playing {title}");
+                } else {
+                    self.message = "Audio is not running; see Setup".into();
+                }
+            }
+            Done::SongLoaded(Err(e)) => {
+                self.loading = None;
+                self.message = format!("Could not load the song: {e:#}");
+            }
+        }
+    }
+
+    /// Decodes a song file on a background thread.
+    pub fn load_file(&mut self, path: PathBuf, title: String) {
+        let Some(engine) = &self.engine else {
+            self.message = "Audio is not running; see Setup".into();
+            return;
+        };
+        let rate = engine.sample_rate;
+        let tx = self.done_tx.clone();
+        self.loading = Some(title.clone());
+        self.message = format!("Loading {title}…");
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::SongLoaded(song::load(&path, &title, rate)));
+        });
+    }
+
+    fn toggle_play(&mut self) {
+        if let Some(engine) = &mut self.engine {
+            if engine.status.playing() {
+                engine.pause();
+            } else {
+                engine.play();
+            }
+        }
+    }
+
+    fn seek_by(&mut self, secs: f64) {
+        if let Some(engine) = &mut self.engine {
+            let to = engine.status.seconds() + secs;
+            engine.seek_seconds(to);
+        }
+    }
+
+    fn on_input_key(&mut self, key: KeyEvent) {
+        let Some(text) = &mut self.input else { return };
         match key.code {
+            KeyCode::Esc => self.input = None,
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(c) => text.push(c),
+            KeyCode::Enter => {
+                let text = self.input.take().unwrap_or_default();
+                self.submit_input(text.trim().to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn submit_input(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        // Paths dragged into a terminal may be quoted or have escaped spaces.
+        let cleaned = text.trim_matches(|c| c == '\'' || c == '"').replace("\\ ", " ");
+        let path = PathBuf::from(&cleaned);
+        if path.exists() {
+            let title = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or(cleaned.clone());
+            self.load_file(path, title);
+        } else {
+            self.message = format!("No such file: {cleaned}");
+        }
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if self.input.is_some() {
+            return self.on_input_key(key);
+        }
+        match key.code {
+            KeyCode::Char(' ') => self.toggle_play(),
+            KeyCode::Char('[') => self.seek_by(-5.0),
+            KeyCode::Char(']') => self.seek_by(5.0),
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Tab => self.next_tab(1),
             KeyCode::BackTab => self.next_tab(TABS.len() - 1),
@@ -96,9 +216,25 @@ impl App {
                 }
             }
             _ => match self.tab {
+                Tab::Songs => self.on_songs_key(key),
                 Tab::Mixer => self.on_slider_key(key, params::MIXER, Sel::Mixer),
                 Tab::Setup => self.on_setup_key(key),
             },
+        }
+    }
+
+    fn on_songs_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('o') | KeyCode::Char('/') | KeyCode::Enter => {
+                self.input = Some(String::new())
+            }
+            KeyCode::Char('s') => {
+                if let Some(engine) = &mut self.engine {
+                    engine.unload();
+                }
+                self.now_playing = None;
+            }
+            _ => {}
         }
     }
 
