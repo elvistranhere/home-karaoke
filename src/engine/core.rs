@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use rtrb::{Consumer, Producer};
 
 use super::calibrate::{self, Job, Target};
+use crate::dsp::voice::VoiceChain;
 use super::params::{Params, db_to_gain};
 use super::song::Song;
 use super::status::{Status, publish_peak};
@@ -163,7 +164,11 @@ pub struct SingerCore {
     listener: Option<Producer<f32>>,
     song_delay: DelayLine,
     rate: u32,
+    voice: VoiceChain,
     mic_buf: Vec<f32>,
+    dry: Vec<f32>,
+    wet_l: Vec<f32>,
+    wet_r: Vec<f32>,
     song_l: Vec<f32>,
     song_r: Vec<f32>,
     /// Click to play this block on the calibration target.
@@ -192,7 +197,11 @@ impl SingerCore {
             replies,
             player: SongPlayer::new(),
             calibration: None,
+            voice: VoiceChain::new(rate as f32),
             mic_buf: vec![0.0; MAX_BLOCK],
+            dry: vec![0.0; MAX_BLOCK],
+            wet_l: vec![0.0; MAX_BLOCK],
+            wet_r: vec![0.0; MAX_BLOCK],
             song_l: vec![0.0; MAX_BLOCK],
             song_r: vec![0.0; MAX_BLOCK],
             click: vec![0.0; MAX_BLOCK],
@@ -292,6 +301,8 @@ impl SingerCore {
             return;
         }
 
+        let (dry, wet_l, wet_r) = (&mut self.dry[..n], &mut self.wet_l[..n], &mut self.wet_r[..n]);
+        self.voice.process(p, mic, dry, wet_l, wet_r);
         let (song_l, song_r) = (&mut self.song_l[..n], &mut self.song_r[..n]);
         self.player.render(song_l, song_r);
         self.status.position.store(self.player.pos as u64, Relaxed);
@@ -300,11 +311,14 @@ impl SingerCore {
         let master = db_to_gain(p.master_singer.get());
         let mic_gain = db_to_gain(p.mic_singer.get()) * master;
         let music_gain = db_to_gain(p.music_singer.get()) * master;
+        // With hardware direct monitoring the singer already hears the dry
+        // voice with zero delay, so only the effects are added.
+        let dry_gain = if p.singer_dry_voice.get() >= 0.5 { 1.0 } else { 0.0 };
         let mut peak = 0f32;
         for (i, frame) in out.chunks_mut(channels).enumerate() {
-            let v = mic[i] * mic_gain;
-            let l = v + song_l[i] * music_gain;
-            let r = v + song_r[i] * music_gain;
+            let v = dry[i] * dry_gain;
+            let l = (v + wet_l[i]) * mic_gain + song_l[i] * music_gain;
+            let r = (v + wet_r[i]) * mic_gain + song_r[i] * music_gain;
             peak = peak.max(l.abs()).max(r.abs());
             write_frame(frame, l, r);
         }
@@ -321,8 +335,9 @@ impl SingerCore {
         if let Some(tx) = &mut self.listener {
             push_listener(tx, n, |i| {
                 let (sl, sr) = song_delay.tick(song_l[i], song_r[i], delay);
-                let v = mic[i] * mic_l;
-                (v + sl * music_l, v + sr * music_l)
+                let vl = (dry[i] + wet_l[i]) * mic_l;
+                let vr = (dry[i] + wet_r[i]) * mic_l;
+                (vl + sl * music_l, vr + sr * music_l)
             });
         } else {
             for i in 0..n {
@@ -442,8 +457,9 @@ mod tests {
         assert!((m.delay_ms - expected_ms).abs() < 0.1, "{m:?} vs {expected_ms}");
     }
 
-    #[test]
-    fn listener_mix_lines_up_voice_with_song() {
+    /// Plays a song with one short burst through a loopback, returns the
+    /// singer output and the left channel of the listener mix.
+    fn run_burst(set: impl Fn(&Params)) -> (Vec<f32>, Vec<f32>) {
         let block = 128;
         let path_frames = 336; // 7 ms headphone-to-mic path
         let (mut mic_tx, mic_rx) = rtrb::RingBuffer::<f32>::new(8192);
@@ -453,9 +469,12 @@ mod tests {
         let params = Arc::new(Params::default());
         params.mic_singer.set(-60.0); // keep the loop from feeding back
         params.music_singer.set(0.0);
-        params.music_listener.set(0.0);
-        params.mic_listener.set(0.0);
         params.round_trip.set(7.0);
+        params.echo_mix.set(0.0);
+        params.reverb_mix.set(0.0);
+        params.comp_ratio.set(1.0);
+        params.eq_high.set(0.0);
+        set(&params);
         let mut core = SingerCore::new(
             params,
             Arc::new(Status::default()),
@@ -465,14 +484,16 @@ mod tests {
             Some(listener_tx),
             48_000,
         );
-        // A song that is silent except for one beat at frame 4800.
+        // Silent except for a 10 ms, 1 kHz burst at frame 4800.
         let mut samples = vec![0.0f32; 48_000 * 2];
-        samples[4800 * 2] = 1.0;
-        samples[4800 * 2 + 1] = 1.0;
+        for i in 0..480 {
+            let s = if (i / 24) % 2 == 0 { 0.5 } else { -0.5 };
+            samples[(4800 + i) * 2] = s;
+            samples[(4800 + i) * 2 + 1] = s;
+        }
         let song = Song { title: "beat".into(), path: "beat".into(), rate: 48_000, samples };
         cmd_tx.push(Command::Load(Arc::new(song))).unwrap();
         cmd_tx.push(Command::Play).unwrap();
-
         let mut path: std::collections::VecDeque<f32> =
             std::iter::repeat_n(0.0, path_frames).collect();
         let singer = loopback(&mut core, &mut mic_tx, &mut path, 100, block);
@@ -480,14 +501,32 @@ mod tests {
         while let Ok(s) = listener_rx.pop() {
             listener.push(s);
         }
-        let left: Vec<f32> = listener.chunks(2).map(|f| f[0]).collect();
-        let hits = |v: &[f32]| v.iter().enumerate().filter(|(_, s)| s.abs() > 0.05).map(|(i, _)| i).collect::<Vec<_>>();
-        // The singer hears the beat at 4800 (after the initial cushion block).
-        let singer_hit = hits(&singer)[0];
-        // Listeners get the song beat and the voice's copy of it together.
-        let listener_hits = hits(&left);
-        assert_eq!(listener_hits, vec![singer_hit + path_frames], "{listener_hits:?}");
-        assert!((left[listener_hits[0]] - 1.2).abs() < 1e-4, "song 1.0 + voice 0.2 coincide");
+        (singer, listener.chunks(2).map(|f| f[0]).collect())
+    }
+
+    fn onset(v: &[f32], threshold: f32) -> usize {
+        v.iter().position(|s| s.abs() > threshold).expect("signal present")
+    }
+
+    #[test]
+    fn listener_mix_lines_up_voice_with_song() {
+        // Song only, then voice only, in the listener mix.
+        let (singer, song_only) = run_burst(|p| {
+            p.mic_listener.set(-60.0);
+            p.music_listener.set(0.0);
+        });
+        let (_, voice_only) = run_burst(|p| {
+            p.mic_listener.set(0.0);
+            p.music_listener.set(-60.0);
+        });
+        let heard = onset(&singer, 0.05);
+        let song_at = onset(&song_only, 0.05);
+        let voice_at = onset(&voice_only, 0.02);
+        // The song is held back by exactly the round trip...
+        assert_eq!(song_at, heard + 336);
+        // ...so the voice (singing along to what the singer heard) lands on
+        // it, give or take the noise gate opening (under 1 ms).
+        assert!(voice_at.abs_diff(song_at) <= 48, "song {song_at}, voice {voice_at}");
     }
 
     #[test]

@@ -22,10 +22,16 @@ pub enum Done {
 pub enum Tab {
     Songs,
     Mixer,
+    Effects,
     Setup,
 }
 
-pub const TABS: &[(Tab, &str)] = &[(Tab::Songs, "Songs"), (Tab::Mixer, "Mixer"), (Tab::Setup, "Setup")];
+pub const TABS: &[(Tab, &str)] = &[
+    (Tab::Songs, "Songs"),
+    (Tab::Mixer, "Mixer"),
+    (Tab::Effects, "Effects"),
+    (Tab::Setup, "Setup"),
+];
 
 /// Rows on the Setup tab.
 pub const SETUP_ROWS: usize = 4;
@@ -38,6 +44,8 @@ pub struct App {
     pub engine: Option<Engine>,
     pub devices: DeviceList,
     pub mixer_sel: usize,
+    pub effects_sel: usize,
+    pub preset: Option<usize>,
     pub setup_sel: usize,
     pub message: String,
     /// Text being typed, when the input line is open.
@@ -62,6 +70,8 @@ impl App {
             engine: None,
             devices: devices::list().unwrap_or_default(),
             mixer_sel: 0,
+            effects_sel: 0,
+            preset: None,
             setup_sel: 0,
             message: String::new(),
             input: None,
@@ -271,6 +281,13 @@ impl App {
             _ => match self.tab {
                 Tab::Songs => self.on_songs_key(key),
                 Tab::Mixer => self.on_slider_key(key, params::MIXER, Sel::Mixer),
+                Tab::Effects => {
+                    if let KeyCode::Char('p') = key.code {
+                        self.next_preset();
+                    } else {
+                        self.on_slider_key(key, params::EFFECTS, Sel::Effects);
+                    }
+                }
                 Tab::Setup => self.on_setup_key(key),
             },
         }
@@ -299,7 +316,18 @@ impl App {
     fn sel_mut(&mut self, which: Sel) -> &mut usize {
         match which {
             Sel::Mixer => &mut self.mixer_sel,
+            Sel::Effects => &mut self.effects_sel,
         }
+    }
+
+    fn next_preset(&mut self) {
+        let i = self.preset.map_or(0, |i| (i + 1) % params::PRESETS.len());
+        let (name, values) = params::PRESETS[i];
+        for (p, v) in values.iter() {
+            self.params.set(*p, *v);
+        }
+        self.preset = Some(i);
+        self.message = format!("Voice preset: {name}");
     }
 
     fn on_slider_key(&mut self, key: KeyEvent, list: &[Param], which: Sel) {
@@ -368,6 +396,7 @@ impl App {
 #[derive(Clone, Copy)]
 enum Sel {
     Mixer,
+    Effects,
 }
 
 /// Steps a device choice through None (default / off) and the device names.

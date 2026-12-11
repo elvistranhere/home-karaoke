@@ -39,6 +39,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match app.tab {
         Tab::Songs => draw_songs(f, body, app),
         Tab::Mixer => draw_sliders(f, body, app, params::MIXER, app.mixer_sel, " Mixer "),
+        Tab::Effects => {
+            let title = match app.preset {
+                Some(i) => format!(" Effects · preset {} (p for next) ", params::PRESETS[i].0),
+                None => " Effects · p cycles presets ".to_string(),
+            };
+            draw_sliders(f, body, app, params::EFFECTS, app.effects_sel, &title)
+        }
         Tab::Setup => draw_setup(f, body, app),
     }
     draw_meters(f, meters, app);

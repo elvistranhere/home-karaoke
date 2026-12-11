@@ -1,6 +1,7 @@
 //! Home karaoke: a terminal app with a low-latency Rust audio engine.
 
 mod config;
+mod dsp;
 mod engine;
 mod ui;
 
