@@ -26,30 +26,51 @@ round trip late. The listener mix delays the song by that measured round
 trip before adding the voice. Bluetooth then delays both equally, so
 listeners hear the take as it was sung (0.15 to 0.35 s after the singer).
 
-## Setup on the Mac
+## Install
 
-1. Install the tools:
+On a Mac, open **Terminal** and paste:
 
-   ```sh
-   brew install rust yt-dlp ffmpeg mpv     # or rustup for Rust
-   ```
+```sh
+curl -fsSL https://raw.githubusercontent.com/elvistranhere/home-karaoke/main/install.sh | bash
+```
 
-2. Build and run:
+It installs Homebrew if you don't have it (it asks first), the tools the
+app uses (yt-dlp, ffmpeg, mpv), and the app itself. Then start it with:
 
-   ```sh
-   cargo run --release
-   ```
+```sh
+karaoke
+```
 
-   The first run asks for microphone access for your terminal app. Allow it
-   (System Settings → Privacy & Security → Microphone).
+Run the same command again to update. To remove the app:
+`curl -fsSL https://raw.githubusercontent.com/elvistranhere/home-karaoke/main/install.sh | bash -s -- --uninstall`.
 
-3. Make the listener output. Open **Audio MIDI Setup**, click **+** →
+Works on Apple Silicon and Intel Macs (macOS 12 or newer). The first start
+asks for microphone access for your terminal app; allow it (or later in
+System Settings → Privacy & Security → Microphone).
+
+<details>
+<summary>Build it yourself instead</summary>
+
+```sh
+brew install rust yt-dlp ffmpeg mpv
+git clone https://github.com/elvistranhere/home-karaoke
+cd home-karaoke
+./install.sh --from-source     # or just: cargo run --release
+```
+
+</details>
+
+## Set up the room
+
+1. Plug in **wired headphones** for the singer and a **wired or USB mic**.
+
+2. Make the listener output. Open **Audio MIDI Setup**, click **+** →
    **Create Multi-Output Device**, tick each listener's Bluetooth headphones,
    choose one as the clock source, and tick **Drift Correction** for the
    others. Start with two pairs: the built-in Bluetooth may stutter with
    three or more.
 
-4. In the app's **Setup** screen (key `4`; Enter opens a device list):
+3. In the app's **Setup** screen (key `4`; Enter opens a device list):
    - **Mic**: a wired or USB mic. Never a Bluetooth headset mic: it drops
      the link to a low-quality call mode and adds a long delay.
    - **Singer headphones**: the wired output.
@@ -62,7 +83,7 @@ listeners hear the take as it was sung (0.15 to 0.35 s after the singer).
    in Audio MIDI Setup, 48 kHz is a good choice). The listener output may
    differ; the app converts.
 
-5. Calibrate, still in Setup:
+4. Calibrate, still in Setup:
    - `c`: hold one cup of the wired headphones against the mic. Five clicks
      measure the singer round trip, which sets how far the listener mix
      holds the song back. It is saved for this mic, headphones and buffer

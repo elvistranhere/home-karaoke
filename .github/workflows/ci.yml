@@ -8,7 +8,14 @@ jobs:
   test:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout makes a SHA-1 repository and cannot fetch this
+      # repository's SHA-256 commits, so check out with git directly.
+      - name: Check out
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -25,3 +32,5 @@ jobs:
       - run: cargo test
         env:
           KARAOKE_TEST_MEDIA: ${{ runner.temp }}/media
+      - name: Check the installer script
+        run: bash -n install.sh

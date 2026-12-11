@@ -433,7 +433,11 @@ fn draw_search_bar(f: &mut Frame, area: Rect, app: &App) {
                 InputKind::Search => " Search YouTube ",
                 InputKind::File => " Open a song file ",
             };
-            let cursor = if (app.frame / 15).is_multiple_of(2) { "▏" } else { " " };
+            let cursor = if (app.frame / 15).is_multiple_of(2) {
+                "▏"
+            } else {
+                " "
+            };
             (
                 label,
                 Line::from(vec![

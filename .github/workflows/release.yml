@@ -1,0 +1,56 @@
+name: Release
+
+# Push a tag like v0.1.0 to build a universal macOS binary and publish it
+# as a GitHub release. install.sh downloads it from there.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - name: Check out
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build for Apple Silicon and Intel
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+      - name: Make a universal binary
+        run: |
+          mkdir -p dist/home-karaoke
+          lipo -create -output dist/home-karaoke/home-karaoke \
+            target/aarch64-apple-darwin/release/home-karaoke \
+            target/x86_64-apple-darwin/release/home-karaoke
+          lipo -info dist/home-karaoke/home-karaoke
+          dist/home-karaoke/home-karaoke --version
+          cp README.md dist/home-karaoke/
+          tar -C dist -czf dist/home-karaoke-macos-universal.tar.gz home-karaoke
+          shasum -a 256 dist/home-karaoke-macos-universal.tar.gz | tee dist/home-karaoke-macos-universal.tar.gz.sha256
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then tag="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"; fi
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/home-karaoke-macos-universal.tar.gz dist/home-karaoke-macos-universal.tar.gz.sha256 --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$tag" dist/home-karaoke-macos-universal.tar.gz dist/home-karaoke-macos-universal.tar.gz.sha256 \
+              --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "home-karaoke $tag" \
+              --notes "Install or update with: curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash"
+          fi

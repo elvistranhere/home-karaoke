@@ -17,8 +17,15 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--check-audio") {
         return check_audio();
     }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("home-karaoke {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("home-karaoke [--list-devices | --check-audio]");
+        println!(
+            "home-karaoke {}\n\nUsage: home-karaoke [OPTION]\n\n  (no option)      start the karaoke app\n  --list-devices   show audio devices as the app sees them\n  --check-audio    run the saved audio setup for 3 s and print levels\n  --version        print the version",
+            env!("CARGO_PKG_VERSION")
+        );
         return Ok(());
     }
     ui::run()
