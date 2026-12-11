@@ -1,4 +1,128 @@
 //! The audio engine: device streams, the real-time mixer and its effects.
 
+pub mod core;
 pub mod devices;
 pub mod params;
+pub mod status;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use anyhow::{Context, Result, bail};
+use cpal::traits::{DeviceTrait, StreamTrait};
+use cpal::{BufferSize, Stream, StreamConfig};
+
+use crate::config::Settings;
+use self::core::{MicFeed, SingerCore};
+use self::params::Params;
+use self::status::Status;
+
+/// Running audio streams. Dropping it stops the audio.
+pub struct Engine {
+    _streams: Vec<Stream>,
+    pub status: Arc<Status>,
+    pub sample_rate: u32,
+    pub buffer_frames: u32,
+    pub errors: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Engine {
+    pub fn start(settings: &Settings, params: Arc<Params>) -> Result<Self> {
+        let mic_dev = devices::find_input(settings.mic_device.as_deref())?;
+        let singer_dev = devices::find_output(settings.singer_device.as_deref())?;
+
+        let out_default = singer_dev
+            .default_output_config()
+            .context("singer output has no usable format")?;
+        let in_default = mic_dev
+            .default_input_config()
+            .context("mic has no usable format")?;
+        let rate = out_default.sample_rate();
+        if in_default.sample_rate() != rate {
+            bail!(
+                "mic runs at {} Hz but the singer output at {} Hz; set both to the same rate in Audio MIDI Setup",
+                in_default.sample_rate(),
+                rate
+            );
+        }
+        let buffer = settings.buffer_frames.max(16);
+        let out_channels = out_default.channels() as usize;
+        let in_channels = in_default.channels() as usize;
+        let mic_channel = settings.mic_channel.min(in_channels - 1);
+
+        let status = Arc::new(Status::default());
+        status.sample_rate.store(rate, Ordering::Relaxed);
+        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        // Mic ring: one second is far more than ever needed; MicFeed keeps
+        // it nearly empty.
+        let (mut mic_tx, mic_rx) = rtrb::RingBuffer::<f32>::new(rate as usize);
+
+        let err_sink = errors.clone();
+        let on_error = move |e: cpal::Error| {
+            if let Ok(mut v) = err_sink.lock() {
+                v.push(e.to_string());
+            }
+        };
+
+        let in_cfg = StreamConfig {
+            channels: in_channels as u16,
+            sample_rate: rate,
+            buffer_size: BufferSize::Fixed(buffer),
+        };
+        let mic_stream = mic_dev
+            .build_input_stream::<f32, _, _>(
+                in_cfg,
+                move |data: &[f32], _| {
+                    let frames = data.len() / in_channels;
+                    let n = frames.min(mic_tx.slots());
+                    if let Ok(mut chunk) = mic_tx.write_chunk(n) {
+                        let (a, b) = chunk.as_mut_slices();
+                        let mut src = data.chunks(in_channels).map(|f| f[mic_channel]);
+                        for s in a.iter_mut().chain(b.iter_mut()) {
+                            *s = src.next().unwrap_or(0.0);
+                        }
+                        chunk.commit_all();
+                    }
+                },
+                on_error.clone(),
+                None,
+            )
+            .context("opening the mic (is microphone access allowed for the terminal?)")?;
+
+        let mut core = SingerCore::new(
+            params.clone(),
+            status.clone(),
+            MicFeed::new(mic_rx, buffer as usize),
+        );
+        let out_cfg = StreamConfig {
+            channels: out_channels as u16,
+            sample_rate: rate,
+            buffer_size: BufferSize::Fixed(buffer),
+        };
+        let singer_stream = singer_dev
+            .build_output_stream::<f32, _, _>(
+                out_cfg,
+                move |data: &mut [f32], _| core.process(data, out_channels),
+                on_error.clone(),
+                None,
+            )
+            .context("opening the singer output")?;
+
+        mic_stream.play()?;
+        singer_stream.play()?;
+
+        Ok(Self {
+            _streams: vec![mic_stream, singer_stream],
+            status,
+            sample_rate: rate,
+            buffer_frames: buffer,
+            errors,
+        })
+    }
+
+    /// One-way latency of one buffer, in ms.
+    pub fn buffer_ms(&self) -> f32 {
+        self.buffer_frames as f32 * 1000.0 / self.sample_rate as f32
+    }
+}

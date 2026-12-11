@@ -11,9 +11,48 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--list-devices") {
         return engine::devices::print_list();
     }
+    if args.iter().any(|a| a == "--check-audio") {
+        return check_audio();
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("home-karaoke [--list-devices]");
+        println!("home-karaoke [--list-devices | --check-audio]");
         return Ok(());
     }
     ui::run()
+}
+
+/// Runs the engine for three seconds with the saved settings and prints
+/// what the audio threads report.
+fn check_audio() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let settings = config::Settings::load();
+    let params = std::sync::Arc::new(engine::params::Params::default());
+    params.apply(&settings.mix);
+    let engine = engine::Engine::start(&settings, params)?;
+    println!(
+        "running at {} Hz, {} frames ({:.2} ms per buffer)",
+        engine.sample_rate,
+        engine.buffer_frames,
+        engine.buffer_ms()
+    );
+    for _ in 0..6 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let st = &engine.status;
+        println!(
+            "mic peak {:.3} · singer peak {:.3} · listener peak {:.3} · mic underruns {} · listener underruns {} · listener queue {:.1} ms · drift {:+.0} ppm",
+            st.mic_peak.get(),
+            st.singer_peak.get(),
+            st.listener_peak.get(),
+            st.mic_underruns.load(Ordering::Relaxed),
+            st.listener_underruns.load(Ordering::Relaxed),
+            st.listener_fill_ms.get(),
+            st.listener_drift_ppm.get(),
+        );
+    }
+    if let Ok(errs) = engine.errors.lock() {
+        for e in errs.iter() {
+            println!("stream error: {e}");
+        }
+    }
+    Ok(())
 }
