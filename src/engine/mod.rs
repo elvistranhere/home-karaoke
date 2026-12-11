@@ -3,6 +3,7 @@
 pub mod calibrate;
 pub mod core;
 pub mod devices;
+pub mod listener;
 pub mod params;
 pub mod song;
 pub mod status;
@@ -30,6 +31,8 @@ pub struct Engine {
     pub status: Arc<Status>,
     pub sample_rate: u32,
     pub buffer_frames: u32,
+    /// Sample rate of the listener output, if one is open.
+    pub listener_rate: Option<u32>,
     pub errors: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -97,6 +100,36 @@ impl Engine {
             )
             .context("opening the mic (is microphone access allowed for the terminal?)")?;
 
+        // Listener output: its own device, clock and (maybe) sample rate.
+        let mut listener_stream = None;
+        let mut listener_tx = None;
+        let mut listener_rate = None;
+        if let Some(name) = settings.listener_device.as_deref() {
+            let dev = devices::find_output(Some(name))?;
+            let cfg = dev
+                .default_output_config()
+                .context("listener output has no usable format")?;
+            let out_rate = cfg.sample_rate();
+            let channels = cfg.channels() as usize;
+            let (tx, rx) = rtrb::RingBuffer::<f32>::new(rate as usize * 2);
+            let mut out = listener::ListenerOut::new(rx, status.clone(), rate, out_rate)?;
+            let stream = dev
+                .build_output_stream::<f32, _, _>(
+                    StreamConfig {
+                        channels: channels as u16,
+                        sample_rate: out_rate,
+                        buffer_size: BufferSize::Default,
+                    },
+                    move |data: &mut [f32], _| out.process(data, channels),
+                    on_error.clone(),
+                    None,
+                )
+                .context("opening the listener output")?;
+            listener_stream = Some(stream);
+            listener_tx = Some(tx);
+            listener_rate = Some(out_rate);
+        }
+
         let (cmd_tx, cmd_rx) = rtrb::RingBuffer::<Command>::new(64);
         let (reply_tx, reply_rx) = rtrb::RingBuffer::<Reply>::new(64);
         let mut core = SingerCore::new(
@@ -105,6 +138,8 @@ impl Engine {
             MicFeed::new(mic_rx, buffer as usize),
             cmd_rx,
             reply_tx,
+            listener_tx,
+            rate,
         );
         let out_cfg = StreamConfig {
             channels: out_channels as u16,
@@ -122,9 +157,15 @@ impl Engine {
 
         mic_stream.play()?;
         singer_stream.play()?;
+        let mut streams = vec![mic_stream, singer_stream];
+        if let Some(s) = listener_stream {
+            s.play()?;
+            streams.push(s);
+        }
 
         Ok(Self {
-            _streams: vec![mic_stream, singer_stream],
+            listener_rate,
+            _streams: streams,
             commands: cmd_tx,
             replies: reply_rx,
             calibrations: Vec::new(),

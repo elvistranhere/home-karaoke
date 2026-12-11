@@ -34,6 +34,35 @@ pub enum Reply {
     Calibrated(Box<Job>),
 }
 
+/// Stereo delay line used to hold the song back for the listener mix.
+pub struct DelayLine {
+    l: Vec<f32>,
+    r: Vec<f32>,
+    write: usize,
+}
+
+impl DelayLine {
+    pub fn new(max_frames: usize) -> Self {
+        let len = max_frames + MAX_BLOCK + 1;
+        Self { l: vec![0.0; len], r: vec![0.0; len], write: 0 }
+    }
+
+    pub fn max_delay(&self) -> usize {
+        self.l.len() - MAX_BLOCK - 1
+    }
+
+    /// Writes one frame and returns the frame from `delay` frames ago.
+    #[inline]
+    pub fn tick(&mut self, l: f32, r: f32, delay: usize) -> (f32, f32) {
+        let len = self.l.len();
+        self.l[self.write] = l;
+        self.r[self.write] = r;
+        let read = (self.write + len - delay.min(len - 1)) % len;
+        self.write = (self.write + 1) % len;
+        (self.l[read], self.r[read])
+    }
+}
+
 /// Plays the loaded song from memory.
 pub struct SongPlayer {
     song: Option<Arc<Song>>,
@@ -130,6 +159,10 @@ pub struct SingerCore {
     replies: Producer<Reply>,
     player: SongPlayer,
     calibration: Option<Box<Job>>,
+    /// Ring to the listener output, if one is open.
+    listener: Option<Producer<f32>>,
+    song_delay: DelayLine,
+    rate: u32,
     mic_buf: Vec<f32>,
     song_l: Vec<f32>,
     song_r: Vec<f32>,
@@ -144,8 +177,14 @@ impl SingerCore {
         mic: MicFeed,
         commands: Consumer<Command>,
         replies: Producer<Reply>,
+        listener: Option<Producer<f32>>,
+        rate: u32,
     ) -> Self {
         Self {
+            listener,
+            // Up to 200 ms of round trip, the slider's limit.
+            song_delay: DelayLine::new(rate as usize / 5),
+            rate,
             params,
             status,
             mic,
@@ -243,6 +282,13 @@ impl SingerCore {
                 write_frame(frame, c, c);
             }
             publish_peak(&self.status.singer_peak, peak);
+            if let Some(tx) = &mut self.listener {
+                let listener_click = target == Target::Listener;
+                push_listener(tx, n, |i| {
+                    let c = if listener_click { click[i] } else { 0.0 };
+                    (c, c)
+                });
+            }
             return;
         }
 
@@ -263,7 +309,49 @@ impl SingerCore {
             write_frame(frame, l, r);
         }
         publish_peak(&self.status.singer_peak, peak);
+
+        // Listener mix: the voice arrives one round trip after the singer
+        // heard the song, so hold the song back by that much.
+        let delay = ((p.round_trip.get() * self.rate as f32 / 1000.0) as usize)
+            .min(self.song_delay.max_delay());
+        let master_l = db_to_gain(p.master_listener.get());
+        let mic_l = db_to_gain(p.mic_listener.get()) * master_l;
+        let music_l = db_to_gain(p.music_listener.get()) * master_l;
+        let song_delay = &mut self.song_delay;
+        if let Some(tx) = &mut self.listener {
+            push_listener(tx, n, |i| {
+                let (sl, sr) = song_delay.tick(song_l[i], song_r[i], delay);
+                let v = mic[i] * mic_l;
+                (v + sl * music_l, v + sr * music_l)
+            });
+        } else {
+            for i in 0..n {
+                song_delay.tick(song_l[i], song_r[i], delay);
+            }
+        }
     }
+}
+
+/// Pushes `n` stereo frames into the listener ring. If the listener side
+/// has stalled and the ring is full, the frames are dropped.
+fn push_listener(tx: &mut Producer<f32>, n: usize, mut frame: impl FnMut(usize) -> (f32, f32)) {
+    let Ok(mut chunk) = tx.write_chunk(n * 2) else {
+        // Still advance the delay line so timing stays consistent.
+        for i in 0..n {
+            frame(i);
+        }
+        return;
+    };
+    let (a, b) = chunk.as_mut_slices();
+    let mut i = 0;
+    let mut it = a.iter_mut().chain(b.iter_mut());
+    while let (Some(l), Some(r)) = (it.next(), it.next()) {
+        let (fl, fr) = frame(i);
+        *l = fl;
+        *r = fr;
+        i += 1;
+    }
+    chunk.commit_all();
 }
 
 /// Writes a stereo frame to an output with any channel count.
@@ -332,6 +420,8 @@ mod tests {
             MicFeed::new(mic_rx, block),
             cmd_rx,
             reply_tx,
+            None,
+            48_000,
         );
         // 7 ms of air and converter delay on top of the buffering.
         let mut path: std::collections::VecDeque<f32> = std::iter::repeat_n(0.0, 336).collect();
@@ -350,6 +440,54 @@ mod tests {
         // measurement is exactly the simulated path.
         let expected_ms = 336.0 / 48.0;
         assert!((m.delay_ms - expected_ms).abs() < 0.1, "{m:?} vs {expected_ms}");
+    }
+
+    #[test]
+    fn listener_mix_lines_up_voice_with_song() {
+        let block = 128;
+        let path_frames = 336; // 7 ms headphone-to-mic path
+        let (mut mic_tx, mic_rx) = rtrb::RingBuffer::<f32>::new(8192);
+        let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<Command>::new(8);
+        let (reply_tx, _reply_rx) = rtrb::RingBuffer::<Reply>::new(8);
+        let (listener_tx, mut listener_rx) = rtrb::RingBuffer::<f32>::new(1 << 16);
+        let params = Arc::new(Params::default());
+        params.mic_singer.set(-60.0); // keep the loop from feeding back
+        params.music_singer.set(0.0);
+        params.music_listener.set(0.0);
+        params.mic_listener.set(0.0);
+        params.round_trip.set(7.0);
+        let mut core = SingerCore::new(
+            params,
+            Arc::new(Status::default()),
+            MicFeed::new(mic_rx, block),
+            cmd_rx,
+            reply_tx,
+            Some(listener_tx),
+            48_000,
+        );
+        // A song that is silent except for one beat at frame 4800.
+        let mut samples = vec![0.0f32; 48_000 * 2];
+        samples[4800 * 2] = 1.0;
+        samples[4800 * 2 + 1] = 1.0;
+        let song = Song { title: "beat".into(), path: "beat".into(), rate: 48_000, samples };
+        cmd_tx.push(Command::Load(Arc::new(song))).unwrap();
+        cmd_tx.push(Command::Play).unwrap();
+
+        let mut path: std::collections::VecDeque<f32> =
+            std::iter::repeat_n(0.0, path_frames).collect();
+        let singer = loopback(&mut core, &mut mic_tx, &mut path, 100, block);
+        let mut listener = Vec::new();
+        while let Ok(s) = listener_rx.pop() {
+            listener.push(s);
+        }
+        let left: Vec<f32> = listener.chunks(2).map(|f| f[0]).collect();
+        let hits = |v: &[f32]| v.iter().enumerate().filter(|(_, s)| s.abs() > 0.05).map(|(i, _)| i).collect::<Vec<_>>();
+        // The singer hears the beat at 4800 (after the initial cushion block).
+        let singer_hit = hits(&singer)[0];
+        // Listeners get the song beat and the voice's copy of it together.
+        let listener_hits = hits(&left);
+        assert_eq!(listener_hits, vec![singer_hit + path_frames], "{listener_hits:?}");
+        assert!((left[listener_hits[0]] - 1.2).abs() < 1e-4, "song 1.0 + voice 0.2 coincide");
     }
 
     #[test]
