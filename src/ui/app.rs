@@ -8,6 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::config::Settings;
 use crate::engine::Engine;
+use crate::engine::calibrate::{self, Target};
 use crate::engine::devices::{self, DeviceList};
 use crate::engine::params::{self, Param, Params};
 use crate::engine::song::{self, Song};
@@ -87,6 +88,57 @@ impl App {
             }
             Err(e) => self.message = format!("Audio not running: {e:#}"),
         }
+        // Use the round trip measured earlier for this mic and headphones.
+        if let Some(ms) = self.settings.round_trip_ms.get(&self.settings.round_trip_key()) {
+            self.params.set(Param::RoundTrip, *ms);
+        }
+    }
+
+    fn start_calibration(&mut self, target: Target) {
+        let Some(engine) = &mut self.engine else {
+            self.message = "Audio is not running".into();
+            return;
+        };
+        if target == Target::Listener && self.settings.listener_device.is_none() {
+            self.message = "Pick a listener output first".into();
+            return;
+        }
+        engine.calibrate(target);
+        self.message = match target {
+            Target::Singer => "Measuring: hold one wired headphone cup against the mic…".into(),
+            Target::Listener => "Measuring: hold one Bluetooth headphone against the mic…".into(),
+        };
+    }
+
+    fn collect_calibrations(&mut self) {
+        let Some(engine) = &mut self.engine else { return };
+        for (target, result) in engine.calibrations.drain(..) {
+            match result {
+                Ok(m) => {
+                    match target {
+                        Target::Singer => {
+                            let key = self.settings.round_trip_key();
+                            self.settings.round_trip_ms.insert(key, m.delay_ms);
+                            self.params.set(Param::RoundTrip, m.delay_ms);
+                        }
+                        Target::Listener => {
+                            let key = self.settings.listener_device.clone().unwrap_or_default();
+                            self.settings.listener_delay_ms.insert(key, m.delay_ms);
+                        }
+                    }
+                    let _ = self.settings.save();
+                    self.message = format!(
+                        "{} delay {:.1} ms (spread {:.1} ms, {} of {} clicks) saved",
+                        if target == Target::Singer { "Singer round trip" } else { "Listener" },
+                        m.delay_ms,
+                        m.spread_ms,
+                        m.clicks_heard,
+                        calibrate::CLICKS
+                    );
+                }
+                Err(e) => self.message = format!("Measurement failed: {e}"),
+            }
+        }
     }
 
     pub fn tick(&mut self) {
@@ -96,6 +148,7 @@ impl App {
         if let Some(engine) = &mut self.engine {
             engine.poll();
         }
+        self.collect_calibrations();
         if let Some(engine) = &self.engine {
             if let Ok(mut errs) = engine.errors.lock() {
                 if let Some(e) = errs.pop() {
@@ -300,6 +353,8 @@ impl App {
                 }
                 self.message = "Press r to restart audio with these settings".into();
             }
+            KeyCode::Char('c') => self.start_calibration(Target::Singer),
+            KeyCode::Char('b') => self.start_calibration(Target::Listener),
             KeyCode::Char('r') => {
                 let _ = self.settings.save();
                 self.devices = devices::list().unwrap_or_default();

@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use rtrb::{Consumer, Producer};
 
+use super::calibrate::{self, Job, Target};
 use super::params::{Params, db_to_gain};
 use super::song::Song;
 use super::status::{Status, publish_peak};
@@ -20,6 +21,8 @@ pub enum Command {
     Pause,
     /// Jump to a frame position.
     Seek(usize),
+    /// Start a click-test measurement. Mutes everything else meanwhile.
+    Calibrate(Box<Job>),
 }
 
 /// Messages from the audio thread back to the interface.
@@ -27,6 +30,8 @@ pub enum Reply {
     /// A song the audio thread no longer needs. It is sent back so the
     /// (possibly large) memory is freed outside the audio callback.
     Retire(Arc<Song>),
+    /// A finished measurement, with the mic recording filled in.
+    Calibrated(Box<Job>),
 }
 
 /// Plays the loaded song from memory.
@@ -124,9 +129,12 @@ pub struct SingerCore {
     commands: Consumer<Command>,
     replies: Producer<Reply>,
     player: SongPlayer,
+    calibration: Option<Box<Job>>,
     mic_buf: Vec<f32>,
     song_l: Vec<f32>,
     song_r: Vec<f32>,
+    /// Click to play this block on the calibration target.
+    click: Vec<f32>,
 }
 
 impl SingerCore {
@@ -144,9 +152,11 @@ impl SingerCore {
             commands,
             replies,
             player: SongPlayer::new(),
+            calibration: None,
             mic_buf: vec![0.0; MAX_BLOCK],
             song_l: vec![0.0; MAX_BLOCK],
             song_r: vec![0.0; MAX_BLOCK],
+            click: vec![0.0; MAX_BLOCK],
         }
     }
 
@@ -175,6 +185,11 @@ impl SingerCore {
                     let total = self.player.song.as_ref().map_or(0, |s| s.frames());
                     self.player.pos = frame.min(total);
                 }
+                Command::Calibrate(job) => {
+                    if let Some(old) = self.calibration.replace(job) {
+                        let _ = self.replies.push(Reply::Calibrated(old));
+                    }
+                }
             }
         }
     }
@@ -197,6 +212,39 @@ impl SingerCore {
         }
         let mic_peak = mic.iter().fold(0f32, |m, s| m.max(s.abs()));
         publish_peak(&self.status.mic_peak, mic_peak);
+
+        // Click test: record the mic, play clicks, and nothing else.
+        let click = &mut self.click[..n];
+        let mut calibrating = None;
+        if let Some(job) = &mut self.calibration {
+            let start = job.written;
+            for (i, c) in click.iter_mut().enumerate() {
+                let k = start + i;
+                if k < job.recorded.len() {
+                    job.recorded[k] = mic[i];
+                    *c = calibrate::click_sample(k % job.window);
+                } else {
+                    *c = 0.0;
+                }
+            }
+            job.written = (start + n).min(job.recorded.len());
+            calibrating = Some(job.target);
+            if job.done() {
+                if let Some(job) = self.calibration.take() {
+                    let _ = self.replies.push(Reply::Calibrated(job));
+                }
+            }
+        }
+        if let Some(target) = calibrating {
+            let mut peak = 0f32;
+            for (i, frame) in out.chunks_mut(channels).enumerate() {
+                let c = if target == Target::Singer { click[i] } else { 0.0 };
+                peak = peak.max(c.abs());
+                write_frame(frame, c, c);
+            }
+            publish_peak(&self.status.singer_peak, peak);
+            return;
+        }
 
         let (song_l, song_r) = (&mut self.song_l[..n], &mut self.song_r[..n]);
         self.player.render(song_l, song_r);
@@ -249,6 +297,59 @@ mod tests {
         }
         assert!(feed.read(&mut out));
         assert_eq!(out, [0.0, 1.0, 2.0, 3.0]);
+    }
+
+    /// Runs the singer core with its output fed back to the mic after
+    /// `path` frames, as if a headphone cup were held to the mic.
+    pub(crate) fn loopback(core: &mut SingerCore, mic_tx: &mut Producer<f32>, path: &mut std::collections::VecDeque<f32>, blocks: usize, block: usize) -> Vec<f32> {
+        let mut all = Vec::new();
+        let mut out = vec![0.0f32; block * 2];
+        for _ in 0..blocks {
+            // The input callback delivers the mic block first.
+            for _ in 0..block {
+                let s = path.pop_front().unwrap_or(0.0);
+                mic_tx.push(s).unwrap();
+            }
+            core.process(&mut out, 2);
+            for f in out.chunks(2) {
+                path.push_back(f[0] * 0.2);
+                all.push(f[0]);
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn click_test_measures_simulated_round_trip() {
+        let block = 128;
+        let (mut mic_tx, mic_rx) = rtrb::RingBuffer::<f32>::new(8192);
+        let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<Command>::new(8);
+        let (reply_tx, mut reply_rx) = rtrb::RingBuffer::<Reply>::new(8);
+        let status = Arc::new(Status::default());
+        let mut core = SingerCore::new(
+            Arc::new(Params::default()),
+            status,
+            MicFeed::new(mic_rx, block),
+            cmd_rx,
+            reply_tx,
+        );
+        // 7 ms of air and converter delay on top of the buffering.
+        let mut path: std::collections::VecDeque<f32> = std::iter::repeat_n(0.0, 336).collect();
+        loopback(&mut core, &mut mic_tx, &mut path, 20, block);
+        cmd_tx.push(Command::Calibrate(Box::new(Job::new(Target::Singer, 48_000)))).unwrap();
+        let mut job = None;
+        for _ in 0..1000 {
+            loopback(&mut core, &mut mic_tx, &mut path, 1, block);
+            if let Ok(Reply::Calibrated(j)) = reply_rx.pop() {
+                job = Some(j);
+                break;
+            }
+        }
+        let m = calibrate::analyse(&job.expect("measurement finished")).unwrap();
+        // In lockstep the mic ring is drained every block, so the
+        // measurement is exactly the simulated path.
+        let expected_ms = 336.0 / 48.0;
+        assert!((m.delay_ms - expected_ms).abs() < 0.1, "{m:?} vs {expected_ms}");
     }
 
     #[test]

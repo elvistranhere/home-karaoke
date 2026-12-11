@@ -154,7 +154,19 @@ fn draw_setup(f: &mut Frame, area: Rect, app: &App) {
         })
         .collect();
     lines.push(Line::raw(""));
-    lines.push(Line::raw("←/→ change · r restart audio with these settings").dark_gray());
+    let rt = s.round_trip_ms.get(&s.round_trip_key());
+    lines.push(Line::raw(match rt {
+        Some(ms) => format!("Singer round trip: {ms:.1} ms (measured)"),
+        None => "Singer round trip: not measured yet, press c".to_string(),
+    }));
+    if let Some(dev) = &s.listener_device {
+        lines.push(Line::raw(match s.listener_delay_ms.get(dev) {
+            Some(ms) => format!("Listener delay: {ms:.0} ms (measured)"),
+            None => "Listener delay: not measured yet, press b".to_string(),
+        }));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::raw("←/→ change · r restart audio · c measure singer round trip · b measure listener delay").dark_gray());
     lines.push(Line::raw(
         "Use wired headphones for the singer and a wired or USB mic. Pick the Multi-Output Device (Audio MIDI Setup) as the listener output.",
     ).dark_gray());

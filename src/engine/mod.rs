@@ -1,5 +1,6 @@
 //! The audio engine: device streams, the real-time mixer and its effects.
 
+pub mod calibrate;
 pub mod core;
 pub mod devices;
 pub mod params;
@@ -24,6 +25,8 @@ pub struct Engine {
     _streams: Vec<Stream>,
     commands: rtrb::Producer<Command>,
     replies: rtrb::Consumer<Reply>,
+    /// Finished click-test measurements, collected by `poll`.
+    pub calibrations: Vec<(calibrate::Target, Result<calibrate::Measurement, String>)>,
     pub status: Arc<Status>,
     pub sample_rate: u32,
     pub buffer_frames: u32,
@@ -124,6 +127,7 @@ impl Engine {
             _streams: vec![mic_stream, singer_stream],
             commands: cmd_tx,
             replies: reply_rx,
+            calibrations: Vec::new(),
             status,
             sample_rate: rate,
             buffer_frames: buffer,
@@ -153,11 +157,21 @@ impl Engine {
         self.send(Command::Seek(frame));
     }
 
+    /// Starts a click test on the singer or listener output.
+    pub fn calibrate(&mut self, target: calibrate::Target) {
+        let job = Box::new(calibrate::Job::new(target, self.sample_rate));
+        self.send(Command::Calibrate(job));
+    }
+
     /// Handles messages from the audio thread. Call it regularly.
     pub fn poll(&mut self) {
         while let Ok(reply) = self.replies.pop() {
             match reply {
                 Reply::Retire(song) => drop(song),
+                Reply::Calibrated(job) => {
+                    let result = calibrate::analyse(&job);
+                    self.calibrations.push((job.target, result));
+                }
             }
         }
     }
