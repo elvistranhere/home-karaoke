@@ -59,7 +59,8 @@ listeners hear the take as it was sung (0.15 to 0.35 s after the singer).
 5. Calibrate, still in Setup:
    - `c`: hold one cup of the wired headphones against the mic. Five clicks
      measure the singer round trip, which sets how far the listener mix
-     holds the song back. It is saved for this mic and headphone pair.
+     holds the song back. It is saved for this mic, headphones and buffer
+     size; measure again after changing any of them.
    - `b`: hold one Bluetooth headphone against the mic to measure that
      path's delay. It is saved per device for reference (and for matching
      several pairs in a later version).

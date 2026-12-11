@@ -23,7 +23,7 @@ pub struct Settings {
     pub listener_device: Option<String>,
     /// Buffer size in frames for the mic and singer streams.
     pub buffer_frames: u32,
-    /// Measured singer round trip per "mic|singer output" pair, in ms.
+    /// Measured singer round trip per "mic|singer output|buffer" setup, in ms.
     pub round_trip_ms: BTreeMap<String, f32>,
     /// Measured listener path delay per listener device, in ms.
     pub listener_delay_ms: BTreeMap<String, f32>,
@@ -48,10 +48,12 @@ impl Default for Settings {
 
 impl Settings {
     pub fn round_trip_key(&self) -> String {
+        // The round trip depends on the buffer size as well as the devices.
         format!(
-            "{}|{}",
+            "{}|{}|{}",
             self.mic_device.as_deref().unwrap_or("default"),
-            self.singer_device.as_deref().unwrap_or("default")
+            self.singer_device.as_deref().unwrap_or("default"),
+            self.buffer_frames
         )
     }
 
