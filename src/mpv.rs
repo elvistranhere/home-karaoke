@@ -13,9 +13,14 @@ use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
-/// Video further off than this is re-seeked; below it, mpv's speed is
-/// nudged so the picture catches up smoothly.
-const SEEK_THRESHOLD: f64 = 0.25;
+/// Video further off than this (in seconds) is re-seeked, e.g. after the
+/// song was seeked; below it, mpv's speed is nudged by a few percent, which
+/// the eye does not notice, until the picture is back in step.
+const SEEK_THRESHOLD: f64 = 1.0;
+/// Closer than this counts as in step.
+const IN_STEP: f64 = 0.04;
+/// Largest speed nudge.
+const MAX_NUDGE: f64 = 0.05;
 const TIME_POS_REQUEST: u64 = 7;
 
 pub struct Mpv {
@@ -40,6 +45,8 @@ impl Mpv {
         let child = Command::new("mpv")
             .arg("--no-terminal")
             .arg("--aid=no") // the engine plays the sound
+            .arg("--hwdec=auto-safe") // smooth playback via the Mac's video decoder
+            .arg("--osd-level=0") // no seek messages flashing over the lyrics
             .arg("--pause")
             .arg("--keep-open=yes")
             .arg("--force-window=yes")
@@ -71,7 +78,7 @@ impl Mpv {
     }
 
     #[cfg(unix)]
-    fn connect(&mut self) -> bool {
+    pub(crate) fn connect(&mut self) -> bool {
         if self.socket.is_some() {
             return true;
         }
@@ -108,6 +115,11 @@ impl Mpv {
     #[cfg(not(unix))]
     fn send(&mut self, _json: serde_json::Value) {}
 
+    #[cfg(not(unix))]
+    pub(crate) fn connect(&mut self) -> bool {
+        false
+    }
+
     /// Reads whatever mpv has said since last time.
     #[cfg(unix)]
     fn read_replies(&mut self) {
@@ -140,27 +152,50 @@ impl Mpv {
     #[cfg(not(unix))]
     fn read_replies(&mut self) {}
 
-    /// Keeps the video in step with the song. `position` is the song time
-    /// the singer hears now, in seconds.
-    pub fn sync(&mut self, position: f64, playing: bool) {
+    /// True once mpv has opened the video and reports a position, so the
+    /// song can start in step with it.
+    pub fn ready(&mut self) -> bool {
         self.read_replies();
+        if self.reported.is_none() && self.connect() {
+            self.send(serde_json::json!({ "command": ["get_property", "time-pos"], "request_id": TIME_POS_REQUEST }));
+        }
+        self.reported.is_some()
+    }
+
+    /// Starts or pauses the picture right away.
+    pub fn set_playing(&mut self, playing: bool) {
         if self.paused != Some(!playing) {
             self.send(serde_json::json!({ "command": ["set_property", "pause", !playing] }));
             self.paused = Some(!playing);
         }
+    }
+
+    /// Keeps the video in step with the song. `position` is the song time
+    /// the singer hears now, in seconds.
+    pub fn sync(&mut self, position: f64, playing: bool) {
+        self.read_replies();
+        self.set_playing(playing);
         if let Some((video_pos, at)) = self.reported {
             // Only trust a fresh report, and not while a seek is landing.
             if at.elapsed() < Duration::from_millis(400) && Instant::now() >= self.settle_until {
-                let ahead = video_pos - position;
-                if ahead.abs() > SEEK_THRESHOLD || !playing && ahead.abs() > 0.05 {
+                // Where the picture is now, allowing for the report's age.
+                let age = if playing {
+                    at.elapsed().as_secs_f64() * self.speed
+                } else {
+                    0.0
+                };
+                let ahead = video_pos + age - position;
+                if ahead.abs() > SEEK_THRESHOLD || (!playing && ahead.abs() > 0.1) {
                     self.send(
                         serde_json::json!({ "command": ["seek", position, "absolute+exact"] }),
                     );
                     self.set_speed(1.0);
-                    self.settle_until = Instant::now() + Duration::from_millis(800);
-                } else if playing {
-                    // Catch up over about two seconds.
-                    self.set_speed((1.0 - ahead / 2.0).clamp(0.9, 1.1));
+                    self.settle_until = Instant::now() + Duration::from_millis(1000);
+                } else if !playing || ahead.abs() < IN_STEP {
+                    self.set_speed(1.0);
+                } else {
+                    // Behind: a touch faster; ahead: a touch slower.
+                    self.set_speed(1.0 - (ahead * 0.5).clamp(-MAX_NUDGE, MAX_NUDGE));
                 }
                 self.reported = None;
             }

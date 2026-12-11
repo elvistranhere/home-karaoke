@@ -120,7 +120,9 @@ pub fn download(hit: &Hit, dir: &Path) -> Result<Cached> {
             let mut cmd = yt_dlp();
             cmd.args([
                 "-f",
-                "bestvideo[height<=720][ext=mp4]/bestvideo[height<=720]/best[height<=720]",
+                // H.264 first: Macs decode it in hardware, so playback stays
+                // smooth. AV1 and VP9 often fall back to the CPU and stutter.
+                "bv*[vcodec^=avc1][height<=720][fps<=30]/bv*[vcodec^=avc1][height<=720]/bv*[height<=720]/b[height<=720]",
                 "-o",
             ])
             .arg(dir.join(format!("{video_prefix}%(ext)s")))

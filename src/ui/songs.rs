@@ -59,6 +59,11 @@ pub struct SongsState {
     pub play_when_ready: Option<String>,
     pub mpv: Option<Mpv>,
     pub last_sync: Instant,
+    /// A loaded song waiting for its video to be ready, and since when.
+    pub waiting_for_video: Option<Instant>,
+    /// When to start the picture: the song comes out of the speakers or
+    /// headphones a little after the app plays it, so the video waits too.
+    pub video_starts_at: Option<Instant>,
 }
 
 impl SongsState {
@@ -81,6 +86,8 @@ impl SongsState {
             play_when_ready: None,
             mpv: None,
             last_sync: Instant::now(),
+            waiting_for_video: None,
+            video_starts_at: None,
         }
     }
 
@@ -342,7 +349,11 @@ impl App {
         };
         let title = song.title.clone();
         engine.load(Arc::new(song));
-        engine.play();
+        // With a video, the song starts once mpv has the picture ready
+        // (see songs_tick), so both begin together.
+        if video.is_none() {
+            engine.play();
+        }
         // While recording, each song gets its own take.
         if let Some(rec) = &self.recording
             && rec.title != title
@@ -351,10 +362,20 @@ impl App {
             self.start_recording(&title);
         }
         self.songs.mpv = None;
+        self.songs.waiting_for_video = None;
+        self.songs.video_starts_at = None;
         if let Some(video) = video {
             match Mpv::open(&video, &title) {
-                Ok(m) => self.songs.mpv = Some(m),
-                Err(e) => self.warn(format!("No video: {e:#}")),
+                Ok(m) => {
+                    self.songs.mpv = Some(m);
+                    self.songs.waiting_for_video = Some(Instant::now());
+                }
+                Err(e) => {
+                    self.warn(format!("No video: {e:#}"));
+                    if let Some(engine) = &mut self.engine {
+                        engine.play();
+                    }
+                }
             }
         }
         self.now_playing = Some(title);
@@ -365,11 +386,53 @@ impl App {
             engine.unload();
         }
         self.songs.mpv = None;
+        self.songs.waiting_for_video = None;
+        self.songs.video_starts_at = None;
         self.now_playing = None;
+    }
+
+    /// How far behind the app the singer hears the song: the output half of
+    /// the measured round trip (the input side is about one buffer).
+    fn output_delay_secs(&self) -> f64 {
+        let rt = self.params.get(crate::engine::params::Param::RoundTrip) as f64;
+        let input = self.engine.as_ref().map_or(0.0, |e| e.buffer_ms() as f64);
+        ((rt - input) / 1000.0).max(0.0)
     }
 
     /// Advances the queue at the end of a song and keeps the video in step.
     pub(super) fn songs_tick(&mut self) {
+        // Start the song the moment its video is ready (or after 3 s).
+        if let Some(since) = self.songs.waiting_for_video {
+            let ready = self
+                .songs
+                .mpv
+                .as_mut()
+                .is_none_or(|m| !m.alive() || m.ready());
+            if ready || since.elapsed() > Duration::from_secs(3) {
+                self.songs.waiting_for_video = None;
+                if let Some(engine) = &mut self.engine {
+                    engine.play();
+                }
+                let delay = Duration::from_secs_f64(self.output_delay_secs());
+                self.songs.video_starts_at = Some(Instant::now() + delay);
+            } else {
+                return;
+            }
+        }
+        // Start the picture once the song's first moment reaches the ears.
+        if let Some(at) = self.songs.video_starts_at {
+            if Instant::now() < at {
+                return;
+            }
+            self.songs.video_starts_at = None;
+            if let Some(mpv) = &mut self.songs.mpv {
+                mpv.set_playing(true);
+            }
+            // The engine has been playing for a moment by now, but give
+            // the first check a full interval anyway.
+            self.songs.last_sync = Instant::now();
+        }
+        let heard_delay = self.output_delay_secs();
         let Some(engine) = &self.engine else { return };
         let (pos, dur, playing) = (
             engine.status.seconds(),
@@ -395,7 +458,9 @@ impl App {
             self.songs.last_sync = Instant::now();
             if let Some(mpv) = &mut self.songs.mpv {
                 if mpv.alive() {
-                    mpv.sync(pos, playing);
+                    // Follow the song as it comes out of the speakers or
+                    // headphones, not as the app sends it.
+                    mpv.sync((pos - heard_delay).max(0.0), playing);
                 } else {
                     self.songs.mpv = None;
                 }
