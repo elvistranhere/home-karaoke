@@ -268,6 +268,13 @@ impl App {
         }
         match key.code {
             KeyCode::Char(' ') => self.toggle_play(),
+            KeyCode::Char('+') | KeyCode::Char('=') => self.nudge(Param::KeyShift, 1.0),
+            KeyCode::Char('-') => self.nudge(Param::KeyShift, -1.0),
+            KeyCode::Char('v') => {
+                let on = self.params.get(Param::VocalReduction) > 0.0;
+                self.params.set(Param::VocalReduction, if on { 0.0 } else { 1.0 });
+                self.message = format!("Vocal reduction {}", if on { "off" } else { "on" });
+            }
             KeyCode::Char('[') => self.seek_by(-5.0),
             KeyCode::Char(']') => self.seek_by(5.0),
             KeyCode::Char('q') => self.quit = true,
@@ -318,6 +325,12 @@ impl App {
             Sel::Mixer => &mut self.mixer_sel,
             Sel::Effects => &mut self.effects_sel,
         }
+    }
+
+    fn nudge(&mut self, p: Param, steps: f32) {
+        let c = params::control(p);
+        self.params.set(p, self.params.get(p) + steps * c.step);
+        self.message = format!("{} {:+.0} {}", c.label, self.params.get(p), c.unit);
     }
 
     fn next_preset(&mut self) {

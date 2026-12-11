@@ -5,6 +5,7 @@ pub mod biquad;
 pub mod dynamics;
 pub mod echo;
 pub mod reverb;
+pub mod song_fx;
 pub mod voice;
 
 #[inline]

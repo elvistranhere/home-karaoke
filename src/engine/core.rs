@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use rtrb::{Consumer, Producer};
 
 use super::calibrate::{self, Job, Target};
+use crate::dsp::song_fx::{KeyShift, VocalReducer};
 use crate::dsp::voice::VoiceChain;
 use super::params::{Params, db_to_gain};
 use super::song::Song;
@@ -165,6 +166,8 @@ pub struct SingerCore {
     song_delay: DelayLine,
     rate: u32,
     voice: VoiceChain,
+    key_shift: KeyShift,
+    vocal_reducer: VocalReducer,
     mic_buf: Vec<f32>,
     dry: Vec<f32>,
     wet_l: Vec<f32>,
@@ -198,6 +201,8 @@ impl SingerCore {
             player: SongPlayer::new(),
             calibration: None,
             voice: VoiceChain::new(rate as f32),
+            key_shift: KeyShift::new(rate, MAX_BLOCK),
+            vocal_reducer: VocalReducer::new(rate as f32),
             mic_buf: vec![0.0; MAX_BLOCK],
             dry: vec![0.0; MAX_BLOCK],
             wet_l: vec![0.0; MAX_BLOCK],
@@ -232,6 +237,7 @@ impl SingerCore {
                 Command::Seek(frame) => {
                     let total = self.player.song.as_ref().map_or(0, |s| s.frames());
                     self.player.pos = frame.min(total);
+                    self.key_shift.reset();
                 }
                 Command::Calibrate(job) => {
                     if let Some(old) = self.calibration.replace(job) {
@@ -305,7 +311,18 @@ impl SingerCore {
         self.voice.process(p, mic, dry, wet_l, wet_r);
         let (song_l, song_r) = (&mut self.song_l[..n], &mut self.song_r[..n]);
         self.player.render(song_l, song_r);
-        self.status.position.store(self.player.pos as u64, Relaxed);
+        let reduce = p.vocal_reduction.get();
+        if reduce > 0.0 {
+            for i in 0..n {
+                (song_l[i], song_r[i]) = self.vocal_reducer.tick(song_l[i], song_r[i], reduce);
+            }
+        }
+        self.key_shift.process(song_l, song_r, p.key_shift.get());
+        // Report the position of what the singer hears now, which trails
+        // the player by the key shifter's delay.
+        let latency = self.key_shift.latency();
+        self.status.song_latency.store(latency as u32, Relaxed);
+        self.status.position.store(self.player.pos.saturating_sub(latency) as u64, Relaxed);
         self.status.playing.store(self.player.playing, Relaxed);
 
         let master = db_to_gain(p.master_singer.get());
@@ -540,5 +557,41 @@ mod tests {
         feed.read(&mut out);
         // Keeps only one cushion behind the newest sample.
         assert_eq!(out, [92.0, 93.0, 94.0, 95.0]);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// `cargo test --release -- --ignored --nocapture cpu_load`
+    #[test]
+    #[ignore]
+    fn cpu_load() {
+        let block = 128;
+        let (mut mic_tx, mic_rx) = rtrb::RingBuffer::<f32>::new(8192);
+        let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<Command>::new(8);
+        let (reply_tx, _r) = rtrb::RingBuffer::<Reply>::new(8);
+        let (listener_tx, mut listener_rx) = rtrb::RingBuffer::<f32>::new(1 << 16);
+        let params = Arc::new(Params::default());
+        params.key_shift.set(3.0);
+        params.vocal_reduction.set(1.0);
+        let mut core = SingerCore::new(params, Arc::new(Status::default()), MicFeed::new(mic_rx, block), cmd_rx, reply_tx, Some(listener_tx), 48_000);
+        let samples: Vec<f32> = (0..48_000 * 20).map(|i| ((i as f32) * 0.01).sin() * 0.3).collect();
+        cmd_tx.push(Command::Load(Arc::new(Song { title: "x".into(), path: "x".into(), rate: 48_000, samples }))).unwrap();
+        cmd_tx.push(Command::Play).unwrap();
+        let mut out = vec![0.0f32; block * 2];
+        let secs = 10.0;
+        let blocks = (48_000.0 * secs / block as f32) as usize;
+        let t = std::time::Instant::now();
+        for b in 0..blocks {
+            for i in 0..block {
+                let _ = mic_tx.push(((b * block + i) as f32 * 0.03).sin() * 0.2);
+            }
+            core.process(&mut out, 2);
+            while listener_rx.pop().is_ok() {}
+        }
+        let used = t.elapsed().as_secs_f32();
+        println!("processed {secs} s of audio in {used:.3} s: {:.1}% of one core", used / secs * 100.0);
     }
 }

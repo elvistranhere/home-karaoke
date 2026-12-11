@@ -134,7 +134,7 @@ fn draw_songs(f: &mut Frame, area: Rect, app: &App) {
         input,
     );
     f.render_widget(
-        Paragraph::new("o open a file (drag it into the terminal) · space play/pause · [ ] seek 5 s · s stop")
+        Paragraph::new("o open a file (drag it into the terminal) · space play/pause · [ ] seek 5 s · s stop · +/- key · v vocal reduction")
             .dark_gray(),
         help,
     );
