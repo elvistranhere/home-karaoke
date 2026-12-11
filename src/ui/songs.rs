@@ -343,6 +343,13 @@ impl App {
         let title = song.title.clone();
         engine.load(Arc::new(song));
         engine.play();
+        // While recording, each song gets its own take.
+        if let Some(rec) = &self.recording
+            && rec.title != title
+        {
+            self.stop_recording();
+            self.start_recording(&title);
+        }
         self.songs.mpv = None;
         if let Some(video) = video {
             match Mpv::open(&video, &title) {

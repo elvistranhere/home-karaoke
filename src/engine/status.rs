@@ -22,6 +22,8 @@ pub struct Status {
     pub listener_fill_ms: AtomicF32,
     /// Current drift correction of the listener resampler, in ppm.
     pub listener_drift_ppm: AtomicF32,
+    /// Frames lost from a recording because the disk fell behind.
+    pub record_dropped: AtomicU64,
     /// Glitches the audio streams reported and recovered from.
     pub stream_hiccups: AtomicU32,
     /// Frames the singer callback has produced; shows the audio is moving.

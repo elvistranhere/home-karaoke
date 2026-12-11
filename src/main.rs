@@ -4,6 +4,7 @@ mod config;
 mod dsp;
 mod engine;
 mod mpv;
+mod recorder;
 mod ui;
 mod youtube;
 

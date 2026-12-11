@@ -18,6 +18,7 @@ use crate::engine::calibrate::{self, Target};
 use crate::engine::devices::{self, DeviceList};
 use crate::engine::params::{self, Param, Params};
 use crate::engine::song::Song;
+use crate::recorder::{self, Recording};
 use crate::youtube::{Cached, Hit};
 
 /// Work finished on a background thread.
@@ -27,6 +28,8 @@ pub enum Done {
     Downloaded(String, anyhow::Result<Cached>),
     /// A decoded song and the video to show with it.
     SongLoaded(anyhow::Result<Song>, Option<PathBuf>),
+    /// A recorded take, written and converted.
+    TakeSaved(anyhow::Result<crate::recorder::Saved>),
 }
 
 /// What the input line is for.
@@ -103,6 +106,7 @@ pub enum Zone {
     PickerRow(usize),
     Calibrate(Target),
     Help,
+    Record,
 }
 
 pub struct App {
@@ -121,6 +125,7 @@ pub struct App {
     pub help: bool,
     pub picker: Option<Picker>,
     pub calibrating: Option<(Target, Instant)>,
+    pub recording: Option<Recording>,
     /// Text being typed, when the input line is open.
     pub input: Option<(InputKind, String)>,
     pub now_playing: Option<String>,
@@ -162,6 +167,7 @@ impl App {
             help: false,
             picker: None,
             calibrating: None,
+            recording: None,
             input: None,
             now_playing: None,
             loading: None,
@@ -222,7 +228,8 @@ impl App {
     // ----- engine --------------------------------------------------------
 
     pub fn restart_engine(&mut self) {
-        // The song lives in the engine, so it stops with it.
+        // The song lives in the engine, so it stops with it; so does a take.
+        self.stop_recording();
         self.engine = None;
         self.analyzer = None;
         self.now_playing = None;
@@ -393,7 +400,19 @@ impl App {
 
     pub fn shutdown(&mut self) {
         self.songs.mpv = None;
+        // Stopping the engine ends the take; then wait for it to be saved.
+        let take = self.recording.take();
         self.engine = None;
+        if let Some(rec) = take {
+            println!("Saving your take…");
+            match rec.finish() {
+                Ok(saved) => {
+                    println!("Saved {}", saved.mix.display());
+                    println!("  and the voice alone: {}", saved.voice.display());
+                }
+                Err(e) => eprintln!("Could not save the take: {e:#}"),
+            }
+        }
         self.settings.mix = self.params.snapshot();
         let _ = self.settings.save();
     }
@@ -414,6 +433,83 @@ impl App {
             Done::Search(r) => self.on_search_done(r),
             Done::Downloaded(id, r) => self.on_downloaded(id, r),
             Done::SongLoaded(r, video) => self.on_song_loaded(r, video),
+            Done::TakeSaved(Ok(saved)) => {
+                let name = saved
+                    .mix
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let mins = saved.seconds as u64 / 60;
+                let secs = saved.seconds as u64 % 60;
+                self.notify_keyed(
+                    Level::Ok,
+                    Some("take"),
+                    format!("Saved {mins}:{secs:02} take “{name}” · F opens the folder"),
+                );
+            }
+            Done::TakeSaved(Err(e)) => self.err(format!("Could not save the take: {e:#}")),
+        }
+    }
+
+    // ----- recording -----------------------------------------------------
+
+    pub(super) fn toggle_recording(&mut self) {
+        if self.recording.is_some() {
+            self.stop_recording();
+        } else {
+            let title = self
+                .now_playing
+                .clone()
+                .unwrap_or_else(|| "Freestyle".into());
+            self.start_recording(&title);
+        }
+    }
+
+    pub(super) fn start_recording(&mut self, title: &str) {
+        let Some(engine) = &mut self.engine else {
+            return self.err("Audio is not running, so there is nothing to record");
+        };
+        match Recording::start(engine.sample_rate, title, &recorder::takes_dir()) {
+            Ok((rec, tx)) => {
+                engine.status.record_dropped.store(0, Ordering::Relaxed);
+                engine.record(Some(tx));
+                self.recording = Some(rec);
+                self.notify_keyed(
+                    Level::Info,
+                    Some("take"),
+                    format!("Recording “{title}” · R to stop"),
+                );
+            }
+            Err(e) => self.err(format!("Could not start recording: {e:#}")),
+        }
+    }
+
+    /// Ends the take; it is saved in the background.
+    pub(super) fn stop_recording(&mut self) {
+        let Some(rec) = self.recording.take() else {
+            return;
+        };
+        if let Some(engine) = &mut self.engine {
+            engine.record(None);
+            let dropped = engine.status.record_dropped.load(Ordering::Relaxed);
+            if dropped > 0 {
+                self.warn(format!(
+                    "The disk fell behind: {dropped} frames are missing from this take"
+                ));
+            }
+        }
+        let tx = self.done_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::TakeSaved(rec.finish()));
+        });
+    }
+
+    fn open_takes_folder(&mut self) {
+        let dir = recorder::takes_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        match std::process::Command::new("open").arg(&dir).status() {
+            Ok(s) if s.success() => {}
+            _ => self.info(format!("Takes are in {}", dir.display())),
         }
     }
 
@@ -506,6 +602,8 @@ impl App {
         }
         match key.code {
             KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('R') => self.toggle_recording(),
+            KeyCode::Char('F') => self.open_takes_folder(),
             KeyCode::Char(' ') => self.toggle_play(),
             KeyCode::Char('+') | KeyCode::Char('=') => self.nudge(Param::KeyShift, 1.0),
             KeyCode::Char('-') => self.nudge(Param::KeyShift, -1.0),
@@ -812,6 +910,7 @@ impl App {
                 self.choose_picker();
             }
             Zone::Calibrate(t) => self.start_calibration(t),
+            Zone::Record => self.toggle_recording(),
         }
     }
 

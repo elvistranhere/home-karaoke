@@ -225,6 +225,12 @@ impl Engine {
         self.send(Command::Seek(frame));
     }
 
+    /// Starts recording into `tx`, or stops with None. A take is complete
+    /// once the engine hands the ring back (see `poll`).
+    pub fn record(&mut self, tx: Option<rtrb::Producer<f32>>) {
+        self.send(Command::Record(tx));
+    }
+
     /// Starts a click test on the singer or listener output.
     pub fn calibrate(&mut self, target: calibrate::Target) {
         let job = Box::new(calibrate::Job::new(target, self.sample_rate));
@@ -236,6 +242,7 @@ impl Engine {
         while let Ok(reply) = self.replies.pop() {
             match reply {
                 Reply::Retire(song) => drop(song),
+                Reply::RecordingStopped(tx) => drop(tx),
                 Reply::Calibrated(job) => {
                     let result = calibrate::analyse(&job);
                     self.calibrations.push((job.target, result));

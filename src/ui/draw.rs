@@ -121,6 +121,33 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         x += w + 1;
     }
 
+    // Recording indicator, clickable.
+    let rec = match &app.recording {
+        Some(r) => {
+            let s = r.started.elapsed().as_secs();
+            let dot = if (app.frame / 15).is_multiple_of(2) {
+                "●"
+            } else {
+                " "
+            };
+            format!(" {dot} REC {}:{:02} ", s / 60, s % 60)
+        }
+        None => " ○ R record ".to_string(),
+    };
+    let rec_w = rec.chars().count() as u16;
+    if x + rec_w + 1 < area.right() {
+        let style = if app.recording.is_some() {
+            Style::new()
+                .fg(Color::Black)
+                .bg(theme::red())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(theme::muted())
+        };
+        buf.set_string(x + 1, area.y, &rec, style);
+        hits.push((Rect::new(x + 1, area.y, rec_w, 1), Zone::Record));
+    }
+
     // Audio status on the right.
     let (dot, text, color) = match &app.engine {
         Some(e) => (
@@ -171,6 +198,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 ("n", "next"),
                 ("+-", "key"),
                 ("v", "vocals"),
+                ("R", "record"),
                 ("?", "help"),
                 ("q", "quit"),
             ],
@@ -392,6 +420,10 @@ fn draw_now_playing(f: &mut Frame, area: Rect, app: &App) {
             params::PRESETS[i].0.to_uppercase(),
             theme::accent(),
         ));
+        badges.push(Span::raw(" "));
+    }
+    if app.recording.is_some() {
+        badges.push(widgets::badge("● REC", theme::red()));
         badges.push(Span::raw(" "));
     }
     if app.songs.mpv.is_some() {
@@ -1431,6 +1463,8 @@ fn draw_help(f: &mut Frame, area: Rect, hits: &mut Hits) {
             ("[ ]", "seek 5 seconds"),
             ("+ -", "key up / down"),
             ("v", "vocal reduction"),
+            ("R", "record takes (each song its own)"),
+            ("F", "open the takes folder"),
             ("?", "this help"),
             ("q", "quit"),
         ],

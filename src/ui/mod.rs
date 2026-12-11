@@ -117,7 +117,7 @@ pub fn run() -> Result<()> {
     })();
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
-    app.shutdown();
     drop(log);
+    app.shutdown();
     result
 }

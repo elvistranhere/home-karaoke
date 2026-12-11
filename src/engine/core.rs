@@ -25,6 +25,9 @@ pub enum Command {
     Seek(usize),
     /// Start a click-test measurement. Mutes everything else meanwhile.
     Calibrate(Box<Job>),
+    /// Start recording into this ring (mix L/R, voice L/R per frame), or
+    /// stop with None.
+    Record(Option<Producer<f32>>),
 }
 
 /// Messages from the audio thread back to the interface.
@@ -34,6 +37,9 @@ pub enum Reply {
     Retire(Arc<Song>),
     /// A finished measurement, with the mic recording filled in.
     Calibrated(Box<Job>),
+    /// A recording ring the audio thread is done with. Dropping it here
+    /// tells the take writer the take has ended.
+    RecordingStopped(Producer<f32>),
 }
 
 /// Stereo delay line used to hold the song back for the listener mix.
@@ -183,6 +189,11 @@ pub struct SingerCore {
     listener: Option<Producer<f32>>,
     /// Lossy tap of (song, voice) frames for the interface's visualizer.
     scope: Option<Producer<f32>>,
+    /// The take being recorded, if any.
+    recorder: Option<Producer<f32>>,
+    /// Listener mix of the current block, kept for the recorder.
+    mix_l: Vec<f32>,
+    mix_r: Vec<f32>,
     song_delay: DelayLine,
     rate: u32,
     voice: VoiceChain,
@@ -211,6 +222,9 @@ impl SingerCore {
         Self {
             listener,
             scope: None,
+            recorder: None,
+            mix_l: vec![0.0; MAX_BLOCK],
+            mix_r: vec![0.0; MAX_BLOCK],
             // Up to 200 ms of round trip, the slider's limit.
             song_delay: DelayLine::new(rate as usize / 5),
             rate,
@@ -265,6 +279,11 @@ impl SingerCore {
                     // Seek to what the singer will hear, ahead of the shifter's delay.
                     self.player.pos = (frame + self.key_shift.latency()).min(total);
                     self.key_shift.reset();
+                }
+                Command::Record(tx) => {
+                    if let Some(old) = std::mem::replace(&mut self.recorder, tx) {
+                        let _ = self.replies.push(Reply::RecordingStopped(old));
+                    }
                 }
                 Command::Calibrate(job) => {
                     if let Some(old) = self.calibration.replace(job) {
@@ -411,17 +430,38 @@ impl SingerCore {
         let master_l = db_to_gain(p.master_listener.get());
         let mic_l = db_to_gain(p.mic_listener.get()) * master_l;
         let music_l = db_to_gain(p.music_listener.get()) * master_l;
-        let song_delay = &mut self.song_delay;
+        let (mix_l, mix_r) = (&mut self.mix_l[..n], &mut self.mix_r[..n]);
+        for i in 0..n {
+            let (sl, sr) = self.song_delay.tick(song_l[i], song_r[i], delay);
+            mix_l[i] = (dry[i] + wet_l[i]) * mic_l + sl * music_l;
+            mix_r[i] = (dry[i] + wet_r[i]) * mic_l + sr * music_l;
+        }
         if let Some(tx) = &mut self.listener {
-            push_listener(tx, n, |i| {
-                let (sl, sr) = song_delay.tick(song_l[i], song_r[i], delay);
-                let vl = (dry[i] + wet_l[i]) * mic_l;
-                let vr = (dry[i] + wet_r[i]) * mic_l;
-                (vl + sl * music_l, vr + sr * music_l)
-            });
-        } else {
-            for i in 0..n {
-                song_delay.tick(song_l[i], song_r[i], delay);
+            push_listener(tx, n, |i| (mix_l[i], mix_r[i]));
+        }
+
+        // Recording: the listener mix (song and voice lined up) and the
+        // voice alone, at the listener mic level.
+        if let Some(tx) = &mut self.recorder {
+            if let Ok(mut chunk) = tx.write_chunk(n * crate::recorder::CHANNELS) {
+                let (a, b) = chunk.as_mut_slices();
+                let mut it = a.iter_mut().chain(b.iter_mut());
+                for i in 0..n {
+                    let frame = [
+                        mix_l[i],
+                        mix_r[i],
+                        (dry[i] + wet_l[i]) * mic_l,
+                        (dry[i] + wet_r[i]) * mic_l,
+                    ];
+                    for v in frame {
+                        if let Some(slot) = it.next() {
+                            *slot = v;
+                        }
+                    }
+                }
+                chunk.commit_all();
+            } else {
+                self.status.record_dropped.fetch_add(n as u64, Relaxed);
             }
         }
     }
@@ -431,10 +471,6 @@ impl SingerCore {
 /// has stalled and the ring is full, the frames are dropped.
 fn push_listener(tx: &mut Producer<f32>, n: usize, mut frame: impl FnMut(usize) -> (f32, f32)) {
     let Ok(mut chunk) = tx.write_chunk(n * 2) else {
-        // Still advance the delay line so timing stays consistent.
-        for i in 0..n {
-            frame(i);
-        }
         return;
     };
     let (a, b) = chunk.as_mut_slices();
@@ -668,6 +704,52 @@ mod tests {
         // The song's last frames were heard, not stuck in the delay.
         let heard_until = (last_loud + 1) * 128;
         assert!(heard_until >= frames, "{heard_until}");
+    }
+
+    #[test]
+    fn records_the_listener_mix_and_voice_until_stopped() {
+        let (_mic_tx, mic_rx) = rtrb::RingBuffer::<f32>::new(64);
+        let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<Command>::new(8);
+        let (reply_tx, mut reply_rx) = rtrb::RingBuffer::<Reply>::new(8);
+        let params = Arc::new(Params::default());
+        params.music_listener.set(0.0);
+        let mut core = SingerCore::new(
+            params,
+            Arc::new(Status::default()),
+            MicFeed::new(mic_rx, 16),
+            cmd_rx,
+            reply_tx,
+            None,
+            48_000,
+        );
+        cmd_tx
+            .push(Command::Load(Arc::new(Song {
+                title: "x".into(),
+                samples: vec![0.25; 48_000 * 2],
+            })))
+            .unwrap();
+        cmd_tx.push(Command::Play).unwrap();
+        let (rec_tx, mut rec_rx) = rtrb::RingBuffer::<f32>::new(1 << 18);
+        cmd_tx.push(Command::Record(Some(rec_tx))).unwrap();
+        let mut out = vec![0.0f32; 256];
+        // Half a second: past the key shifter's delay and the round trip.
+        for _ in 0..200 {
+            core.process(&mut out, 2);
+        }
+        cmd_tx.push(Command::Record(None)).unwrap();
+        core.process(&mut out, 2);
+        // 200 blocks of 128 frames, four samples per frame.
+        assert_eq!(rec_rx.slots(), 200 * 128 * crate::recorder::CHANNELS);
+        let mut got = Vec::new();
+        while let Ok(s) = rec_rx.pop() {
+            got.push(s);
+        }
+        // Once the song has passed the delays, the mix carries it; the
+        // voice channels stay silent with no mic input.
+        let last = &got[got.len() - 4..];
+        assert!(last[0] > 0.2 && last[1] > 0.2, "{last:?}");
+        assert_eq!(&last[2..], &[0.0, 0.0]);
+        assert!(matches!(reply_rx.pop(), Ok(Reply::RecordingStopped(_))));
     }
 
     #[test]

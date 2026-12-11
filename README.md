@@ -129,6 +129,8 @@ Alacritty, and fall back to the nearest 256 colours in macOS Terminal.
 | `[` `]` | anywhere | seek 5 s |
 | `+` `-` | anywhere | key up / down a semitone |
 | `v` | anywhere | vocal reduction on / off |
+| `R` | anywhere | start / stop recording |
+| `F` | anywhere | open the folder with your takes |
 | ← → / ↑ ↓ | Mixer | pick a fader / move it (Shift for fine steps) |
 | ↑ ↓ / ← → | Effects | pick a control / change it |
 | `0` | Mixer, Effects | back to the default value |
@@ -142,6 +144,22 @@ its speed so the picture follows what the singer hears.
 
 Downloading from YouTube may go against YouTube's terms; local song files
 work the same way.
+
+## Recording
+
+Press `R` (or click **○ R record** at the top) to record; press it again to
+stop. While recording, every song gets its own take, named with the date
+and the song, like `2026-12-11 21.03 Dancing Queen.m4a`. Quitting the app
+mid-take saves it too.
+
+Each take is two files in `~/Music/home-karaoke` (`F` opens the folder):
+
+- **the take**: the song and your voice with the effects, already lined
+  up, the way listeners heard it;
+- **(voice)**: just your voice with the effects, for remixing.
+
+They are AAC in `.m4a`, small enough to send in a chat, and open in Music,
+QuickTime, GarageBand or any phone. If ffmpeg is missing they stay `.wav`.
 
 ## What is in v1
 
@@ -188,5 +206,4 @@ cargo test --release -- --ignored --nocapture cpu_load
 - One output stream per Bluetooth pair (Windows support, and delaying the
   faster pairs to match the slowest).
 - Offline AI stem splitting for better vocal removal.
-- Recording each take to WAV.
 - A Tauri window over the same engine.
